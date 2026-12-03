@@ -1,0 +1,23 @@
+{
+  "name": "gongyoleg-kontroll",
+  "version": "0.1.0",
+  "description": "Göngyölegegyenleg-egyeztető demó: determinisztikus motor + AI-réteg",
+  "scripts": {
+    "demo": "tsx scripts/run.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "decimal.js": "^10.6.0",
+    "seedrandom": "^3.0.5"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/seedrandom": "^3.0.8",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "private": true,
+  "type": "module"
+}

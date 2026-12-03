@@ -11,7 +11,9 @@
     "agent:live": "tsx --env-file=.env.local scripts/agent-live.ts",
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "gi:seed": "tsx --env-file=.env.local scripts/gi/seed.ts",
+    "gi:dictionary": "tsx scripts/gi/data-dictionary.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.16.0",

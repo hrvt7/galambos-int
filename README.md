@@ -9,7 +9,7 @@ Göngyölegegyenleg-egyeztető demó egy logisztikai szolgáltatónak. A rendsze
 ```bash
 npm install
 npm run demo   # generálás → egyeztetés → precision/recall
-npm test       # 17 teszt
+npm test       # 32 teszt
 ```
 
 ## Mit csinál most (1. mérföldkő: determinisztikus mag)
@@ -30,9 +30,22 @@ npm test       # 17 teszt
 | `unknown_document` | Az ügyfélnél van, nálunk nincs |
 | `unexplained` | Egyik szabály sem magyarázza → agent |
 
+## 2. mérföldkő: adatbázis és AI-kinyerés
+
+- `supabase/migrations/` – séma, `ledger_at()` és `pending_wash_rejects()` SQL-függvény, `v_ledger_daily`, `v_run_metrics`, RLS. Egy teszt beágyazott Postgresben (PGlite) igazolja, hogy az SQL-főkönyv darabra egyezik a TypeScript-főkönyvvel.
+- `supabase/seed.sql` – a generált adat, idempotensen (`npm run seed:sql` újragenerálja).
+- `scripts/render/xlsx.ts` – az ügyfél saját formátumú XLSX-kimutatása.
+- `lib/ai/extract.ts` – Claude tool use, Zod-séma, egy javítókör, utána determinisztikus ellenőrzés (aritmetika, bizonylatsorok összege vs összesítő).
+- `lib/ai/alias.ts` – típuskód-javaslat; csak `proposed` státuszt adhat, és csak létező típusra.
+
+### Bekötés
+
+1. Supabase-projekt (EU-régió) → SQL Editorban a két migráció, majd a `supabase/seed.sql`.
+2. `cp .env.example .env.local`, ide az `ANTHROPIC_API_KEY`.
+3. `npm run extract:live` – valódi Claude-hívással: XLSX → kinyerés → egyeztetés → precision/recall.
+
 ## Következik
 
-1. Supabase-séma és a `v_ledger_period` SQL-nézet (a `lib/reconcile/ledger.ts` SQL-megfelelője)
-2. Kimutatás renderelése XLSX/PDF-be, AI-kinyerés és alias-javaslat (Claude API, Zod)
-3. Nyomozó agent csak olvasó eszközökkel, lépésnaplóval
-4. Next.js felület: áttekintés, feltöltés, eredmény, mérés
+1. Nyomozó agent csak olvasó eszközökkel, lépésnaplóval
+2. Next.js felület: áttekintés, feltöltés, eredmény, mérés
+3. PDF és szkennelt formátum, vitalevél, MCP, NAV

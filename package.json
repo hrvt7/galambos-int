@@ -5,13 +5,19 @@
   "scripts": {
     "demo": "tsx scripts/run.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "extract:live": "tsx --env-file=.env.local scripts/extract-live.ts",
+    "seed:sql": "tsx scripts/seed-sql.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.16.0",
     "decimal.js": "^10.6.0",
-    "seedrandom": "^3.0.5"
+    "exceljs": "^4.4.0",
+    "seedrandom": "^3.0.5",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "@types/node": "^26.6.11",
     "@types/seedrandom": "^3.0.8",
     "tsx": "^4.23.15",

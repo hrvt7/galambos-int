@@ -28,7 +28,8 @@ Szabályok:
 - A cikkódokat betűre pontosan úgy írd át, ahogy a dokumentumban állnak. Ne fordítsd le, ne javítsd, ne egységesítsd.
 - Számot ne számolj ki és ne javíts ki. Ha egy cella olvashatatlan, a sor confidence értéke legyen 0.5 alatt.
 - Dátum: YYYY-MM-DD. Irány: átadva/szennyes = receipt, visszakapva/tiszta = dispatch, selejt = scrap.
-- Minden bizonylatsort vegyél fel, akkor is, ha kétszer szerepel.`;
+- Minden bizonylatsort vegyél fel, akkor is, ha kétszer szerepel.
+- A választ KIZÁRÓLAG a submit_statement eszköz meghívásával add meg, szöveges válasz nélkül.`;
 
 const TOOL: Anthropic.Tool = {
   name: 'submit_statement',
@@ -79,7 +80,7 @@ export async function extractStatement(opts: {
       max_tokens: 16000,
       system: SYSTEM,
       tools: [TOOL],
-      tool_choice: { type: 'tool', name: TOOL.name },
+      tool_choice: { type: 'auto' }, // forced tool choice is not supported by every model
       messages,
     });
     usage.calls++;
@@ -87,7 +88,12 @@ export async function extractStatement(opts: {
     usage.outputTokens += res.usage.output_tokens;
 
     const call = res.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
-    if (!call) throw new Error('A modell nem hívta meg a submit_statement eszközt.');
+    if (!call) {
+      // Answered in prose: ask once more for the tool call.
+      messages.push({ role: 'assistant', content: res.content as Anthropic.ContentBlockParam[] });
+      messages.push({ role: 'user', content: 'Kérlek, add meg az átiratot a submit_statement eszköz meghívásával.' });
+      continue;
+    }
     const parsed = ExtractedStatement.safeParse(call.input);
     if (parsed.success) {
       const issues = checkStatement(parsed.data);
@@ -107,5 +113,5 @@ export async function extractStatement(opts: {
       content: [{ type: 'tool_result', tool_use_id: call.id, is_error: true, content: `Séma-hiba, javítsd: ${parsed.error.message}` }],
     });
   }
-  throw new Error('A kinyerés kétszer sem felelt meg a sémának.');
+  throw new Error('A kinyerés két próbálkozás után sem adott érvényes, sémának megfelelő eszközhívást.');
 }

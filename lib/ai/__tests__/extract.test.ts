@@ -52,11 +52,11 @@ describe('extractStatement', () => {
     expect(evaluate(rec.findings, ds.injected).recall).toBe(1);
   });
 
-  it('forces the tool and sends the document text', async () => {
+  it('offers the tool and sends the document text', async () => {
     const client = fake(perfect());
     await extractStatement({ client, customerId: customer.id, input: { kind: 'text', text: 'SZL-BE-4148' } });
-    const p = client.calls[0] as { tool_choice: { name: string }; messages: { content: { text: string }[] }[] };
-    expect(p.tool_choice.name).toBe('submit_statement');
+    const p = client.calls[0] as { tools: { name: string }[]; messages: { content: { text: string }[] }[] };
+    expect(p.tools.map((t) => t.name)).toEqual(['submit_statement']);
     expect(p.messages[0].content[0].text).toContain('SZL-BE-4148');
   });
 
@@ -82,6 +82,24 @@ describe('extractStatement', () => {
     expect(client.calls).toHaveLength(2);
     expect(r.status).toBe('extracted');
     expect(r.usage).toEqual({ inputTokens: 2000, outputTokens: 1000, calls: 2 });
+  });
+
+  it('a prose answer gets one nudge to call the tool', async () => {
+    let n = 0;
+    const client: MessagesClient = {
+      messages: {
+        create: async () => {
+          n++;
+          const content = n === 1
+            ? [{ type: 'text', text: 'Íme az átirat…' }]
+            : [{ type: 'tool_use', id: 'tu', name: 'submit_statement', input: perfect(), caller: { type: 'direct' } }];
+          return { content: content as never, usage: { input_tokens: 10, output_tokens: 5 } as never };
+        },
+      },
+    };
+    const r = await extractStatement({ client, customerId: customer.id, input: { kind: 'text', text: 'x' } });
+    expect(n).toBe(2);
+    expect(r.status).toBe('extracted');
   });
 
   it('gives up after two schema failures instead of guessing', async () => {

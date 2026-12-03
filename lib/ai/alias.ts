@@ -29,9 +29,9 @@ export async function proposeAlias(opts: {
     model,
     max_tokens: 1000,
     system:
-      'Göngyölegtípus-megfeleltetést javasolsz. Csak a megadott törzsből választhatsz. Ha nem egyértelmű, typeCode legyen null. Indokolj röviden, magyarul.',
+      'Göngyölegtípus-megfeleltetést javasolsz. Csak a megadott törzsből választhatsz. Ha nem egyértelmű, typeCode legyen null. Indokolj röviden, magyarul. A választ kizárólag a propose_alias eszköz meghívásával add meg.',
     tools: [TOOL],
-    tool_choice: { type: 'tool', name: TOOL.name },
+    tool_choice: { type: 'auto' },
     messages: [
       {
         role: 'user',

@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ConsolePayload, FileReport, RunEvent } from '../../lib/gi/service';
 import { FlowGraph, type FlowEdge, type FlowNode, type NodeState } from './flow';
+import AskPanel from './ask';
 
 type A = ConsolePayload['anomalies'][number];
 type Tab = 'overview' | 'anomalies' | 'import' | 'eval';
@@ -173,6 +174,12 @@ export default function Console() {
   }, [data, live]);
 
   const agentState = phase === 'running' ? 'dolgozik' : data ? 'kész' : 'készenlétben';
+  const onRef = (ref: string) => {
+    if (!data) return;
+    const a = data.anomalies.find((x) => `${x.type}:${x.ref_id}` === ref);
+    if (a) return open(a);
+    setGroup('all'); setSev('all'); setType('all'); setSel(null); setQ(ref); setTab('anomalies');
+  };
   const reset = () => { setData(null); setPhase('idle'); setLive(emptyLive()); setLog([]); };
 
   return (
@@ -374,6 +381,7 @@ export default function Console() {
           </section>
         )}
       </div>
+      {data && phase === 'done' && data.evaluation && <AskPanel onRef={onRef} />}
     </div>
   );
 }

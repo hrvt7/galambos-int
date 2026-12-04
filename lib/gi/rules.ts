@@ -2,7 +2,7 @@
 // Pure function over the normalized tables. No AI here: every amount is computed by code in integer cents.
 // Each anomaly carries its evidence (source rows), its money exposure in EUR and a priority.
 
-export const RULE_VERSION = 'gi-rules-1.0';
+export const RULE_VERSION = 'gi-rules-1.1';
 
 type Row = Record<string, unknown>;
 export type Tables = Record<string, Row[]>;
@@ -105,10 +105,24 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
   const ev = (orderId: string, kind: string) => eventsByOrder.get(orderId)?.find((e) => e.kind === kind);
   const docsByOrder = groupBy(T.documents, (d) => String(d.order_id));
   const invById = new Map(T.invoices.map((i) => [String(i.id), i]));
-  const linesByOrder = groupBy(T.invoice_lines.filter((l) => l.order_id), (l) => String(l.order_id));
+  // Order references on invoices are typed by hand: "ord-2026-00045", "ORD 2026/00045". Match them on letters+digits only.
+  const canon = (v: unknown) => String(v).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const byCanon = new Map(orders.map((o) => [canon(o.id), String(o.id)]));
+  const repaired: { line: string; raw: string; order: string }[] = [];
+  const orderOf = (l: Row) => {
+    const raw = String(l.order_id);
+    if (orderById.has(raw)) return raw;
+    const hit = byCanon.get(canon(raw));
+    if (hit) repaired.push({ line: String(l.id), raw, order: hit });
+    return hit ?? raw;
+  };
+  const linesByOrder = groupBy(T.invoice_lines.filter((l) => l.order_id), orderOf);
   const linesByInvoice = groupBy(T.invoice_lines, (l) => String(l.invoice_id));
-  const outLines = (orderId: string) => (linesByOrder.get(orderId) ?? []).filter((l) => invById.get(String(l.invoice_id))?.direction === 'outbound');
-  const inLines = (orderId: string) => (linesByOrder.get(orderId) ?? []).filter((l) => invById.get(String(l.invoice_id))?.direction === 'inbound');
+  const dupInvoices = new Set<string>(); // filled by R7 before any billing rule runs
+  const outLines = (orderId: string) => (linesByOrder.get(orderId) ?? []).filter((l) => invById.get(String(l.invoice_id))?.direction === 'outbound' && !dupInvoices.has(String(l.invoice_id)));
+  const inLines = (orderId: string) => (linesByOrder.get(orderId) ?? []).filter((l) => invById.get(String(l.invoice_id))?.direction === 'inbound' && !dupInvoices.has(String(l.invoice_id)));
+  /** Converts cents between EUR and HUF at the day's rate (an invoice may come in another currency than agreed). */
+  const convC = (cents: number, from: string, to: string, d: string) => (from === to ? cents : to === 'EUR' ? Math.round(cents / fxOn(d)) : Math.round(cents * fxOn(d)));
   const tolC = (t: Row, amountC: number) => Math.max(c(t.amount_tolerance_abs), Math.round((amountC * Number(t.amount_tolerance_pct)) / 100));
 
   const push = (a: Omit<Anomaly, 'severity' | 'priority'> & { severity?: Severity; priorityFloor?: number }) => {
@@ -117,11 +131,17 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
   };
 
   // Waiting time per order, from GPS/telematics events
-  const waits = new Map<string, { pickup: number; delivery: number }>();
+  const waits = new Map<string, { pickup: number; delivery: number; fromPod?: Row }>();
   for (const o of orders) {
     const id = String(o.id);
     const ap = ev(id, 'arrival_pickup'), ls = ev(id, 'loading_start'), ad = ev(id, 'arrival_delivery'), us = ev(id, 'unloading_start');
-    if (ap && ls && ad && us) waits.set(id, { pickup: minutes(ap.ts, ls.ts), delivery: minutes(ad.ts, us.ts) });
+    const pickup = ap && ls ? minutes(ap.ts, ls.ts) : 0;
+    if (ad && us) waits.set(id, { pickup, delivery: minutes(ad.ts, us.ts) });
+    else {
+      // GPS gap: the driver's note on the signed POD is the only proof of the waiting time
+      const pod = (docsByOrder.get(id) ?? []).find((d) => d.kind === 'POD' && /(\d{2,4})\s*perc/i.test(String(d.remarks ?? '')));
+      if (pod) waits.set(id, { pickup, delivery: Number(String(pod.remarks).match(/(\d{2,4})\s*perc/i)![1]), fromPod: pod });
+    }
   }
   const waitChargeC = (waitMin: number, t: Row) => {
     const billable = Math.max(0, waitMin - Number(t.free_wait_min));
@@ -133,6 +153,56 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
     const d = ev(orderId, 'delivered');
     return d ? String(d.ts).slice(0, 10) : null;
   };
+
+  // ---------- R7: duplicate invoices (runs first, the billing rules ignore what it finds) ----------
+  // A later invoice is a duplicate when every order line on it was already billed to the same partner, with the
+  // same kind and (nearly) the same amount: re-sent with a new number, re-keyed with a cent of difference, or folded
+  // into a collective invoice. A top-up or a correction invoice has a different amount, so it is not a duplicate.
+  {
+    const near = (a: number, b: number) => Math.abs(a - b) <= Math.max(100, Math.round(Math.abs(b) * 0.01));
+    const parties = groupBy(T.invoices.filter((i) => i.counterparty_type !== 'supplier'), (i) => `${i.direction}|${i.counterparty_id}`);
+    for (const invs of parties.values()) {
+      const sorted = [...invs].sort((a, b) => String(a.issue_date).localeCompare(String(b.issue_date)) || String(a.id).localeCompare(String(b.id)));
+      const seen = new Map<string, { inv: Row; amountC: number }[]>(); // "order|kind" → earlier lines
+      const seenNo = new Map<string, Row>();
+      for (const inv of sorted) {
+        const id = String(inv.id);
+        const ls = (linesByInvoice.get(id) ?? []).filter((l) => l.order_id);
+        const matches = ls.map((l) => (seen.get(`${orderOf(l)}|${l.kind}`) ?? []).find((x) => x.inv.currency === inv.currency && near(c(l.amount), x.amountC)));
+        const sameNo = seenNo.get(String(inv.invoice_no));
+        const isDup = (ls.length > 0 && matches.every(Boolean)) || !!sameNo;
+        if (!isDup) {
+          for (const l of ls) {
+            const k = `${orderOf(l)}|${l.kind}`;
+            seen.set(k, [...(seen.get(k) ?? []), { inv, amountC: c(l.amount) }]);
+          }
+          seenNo.set(String(inv.invoice_no), inv);
+          continue;
+        }
+        dupInvoices.add(id);
+        const firsts = [...new Set((sameNo ? [sameNo] : matches.map((x) => x!.inv)).map((x) => x))];
+        const cur = String(inv.currency);
+        const totalC = c(inv.net_total);
+        const orderIds = [...new Set(ls.map(orderOf))];
+        const outbound = inv.direction === 'outbound';
+        const how = sameNo
+          ? `A ${inv.invoice_no} számlaszám kétszer szerepel (${sameNo.issue_date} és ${inv.issue_date}).`
+          : firsts.length > 1
+            ? `A ${inv.invoice_no} gyűjtőszámla ${orderIds.length} fuvart számláz (${orderIds.join(', ')}), amelyeket ${firsts.map((f) => f.invoice_no).join(', ')} már egyenként kiszámlázott.`
+            : `A ${inv.invoice_no} számla ugyanazt a fuvart (${orderIds.join(', ')}) ugyanannyiért számlázza${matches.some((x, i) => x!.amountC !== c(ls[i].amount)) ? ' (legfeljebb 1% eltéréssel, ami kézi újragépelésre utal)' : ''}, mint a korábbi ${firsts[0].invoice_no}, új számlaszámmal.`;
+        push({
+          type: 'duplicate_invoice', ref_table: 'invoices', ref_id: id,
+          title: outbound ? `Saját vevői számla kétszer kiállítva: ${inv.invoice_no}` : `Duplikált alvállalkozói számla: ${inv.invoice_no} (${inv.counterparty_id})`,
+          expected_value: m(totalC), actual_value: m(totalC * 2), difference: m(totalC), currency: cur,
+          exposure_eur: m(eurC(totalC, cur, String(inv.issue_date))), confidence: sameNo ? 0.97 : firsts.length > 1 ? 0.8 : 0.85,
+          explanation: how + (outbound ? ' A vevő kétszer kapta meg ugyanazt a tételt: reklamáció és bizalomvesztés lesz belőle.' : ''),
+          recommended_action: outbound ? 'Sztornó számla a vevőnek, mielőtt észreveszi; a kétszeri kiállítás okát a számlázásban megkeresni.' : 'Kifizetés leállítása, a partnertől sztornó kérése.',
+          order_id: orderIds[0] ?? null, counterparty_id: String(inv.counterparty_id),
+          evidence: [...firsts.map((f) => ({ source_table: 'invoices', source_id: String(f.id), note: 'korábbi számla' })), { source_table: 'invoices', source_id: id, note: 'ismételt számla' }],
+        });
+      }
+    }
+  }
 
   // ---------- R1–R4: customer billing (revenue leakage) ----------
   for (const o of orders) {
@@ -190,18 +260,23 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
       const billedWaitC = lines.filter((l) => l.kind === 'waiting').reduce((a, l) => a + c(l.amount), 0);
       if (expectedC > 0 && expectedC - billedWaitC > tolC(t, expectedC)) {
         const diff = expectedC - billedWaitC;
-        const ad = ev(id, 'arrival_delivery')!, us = ev(id, 'unloading_start')!;
+        const ad = ev(id, 'arrival_delivery'), us = ev(id, 'unloading_start');
+        const proof = w.fromPod
+          ? [{ source_table: 'documents', source_id: String(w.fromPod.id), field: 'remarks', note: 'GPS-kiesés: a POD megjegyzése a bizonyíték' }]
+          : [ad && { source_table: 'shipment_events', source_id: String(ad.id), field: 'ts', note: 'érkezés lerakóhelyre' }, us && { source_table: 'shipment_events', source_id: String(us.id), field: 'ts', note: 'lerakás kezdete' }].filter(Boolean) as Evidence[];
+        const ap = ev(id, 'arrival_pickup'), ls = ev(id, 'loading_start');
+        if (w.pickup > Number(t.free_wait_min) && ap && ls) proof.push({ source_table: 'shipment_events', source_id: String(ls.id), field: 'ts', note: 'felrakás kezdete' });
         push({
           type: 'unbilled_waiting_time', ref_table: 'transport_orders', ref_id: id,
           title: `Ki nem számlázott várakozás: ${id}`,
           expected_value: m(expectedC), actual_value: m(billedWaitC), difference: m(diff), currency: cur,
-          exposure_eur: m(eurC(diff, cur, delivered)), confidence: 0.9,
-          explanation: `A telematika szerint a jármű ${w.delivery} percet várt lerakásra${w.pickup > Number(t.free_wait_min) ? ` és ${w.pickup} percet felrakásra` : ''}. A szerződés ${t.free_wait_min} perc ingyenes várakozás után ${fmt(c(t.wait_rate_per_hour), cur)}/óra díjat enged meg ${t.billing_increment_min} perces egységekben, ez ${p.hours + d.hours} óra = ${fmt(expectedC, cur)}. A számlán ${fmt(billedWaitC, cur)} várakozás szerepel.`,
+          exposure_eur: m(eurC(diff, cur, delivered)),
+          confidence: w.fromPod ? 0.75 : 0.9,
+          explanation: `${w.fromPod ? 'A GPS-adat hiányzik, de az aláírt POD megjegyzése szerint' : 'A telematika szerint'} a jármű ${w.delivery} percet várt lerakásra${w.pickup > Number(t.free_wait_min) ? ` és ${w.pickup} percet felrakásra` : ''}. A szerződés ${t.free_wait_min} perc ingyenes várakozás után ${fmt(c(t.wait_rate_per_hour), cur)}/óra díjat enged meg ${t.billing_increment_min} perces egységekben, ez ${p.hours + d.hours} óra = ${fmt(expectedC, cur)}. A számlán ${fmt(billedWaitC, cur)} várakozás szerepel.`,
           recommended_action: 'Várakozási díj utólagos kiszámlázása; a POD megjegyzése és a GPS-napló a bizonyíték.',
           order_id: id, counterparty_id: String(o.customer_id),
           evidence: [
-            { source_table: 'shipment_events', source_id: String(ad.id), field: 'ts', note: 'érkezés lerakóhelyre' },
-            { source_table: 'shipment_events', source_id: String(us.id), field: 'ts', note: 'lerakás kezdete' },
+            ...proof,
             { source_table: 'tariffs', source_id: String(t.id), field: 'wait_rate_per_hour' },
             ...lines.map((l) => ({ source_table: 'invoice_lines', source_id: String(l.id), field: 'kind' })),
           ],
@@ -229,7 +304,9 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
     }
   }
 
-  // ---------- R5–R7: subcontractor invoices (cost leakage) ----------
+  // ---------- R5–R6: subcontractor invoices (cost leakage) ----------
+  // All invoices of an order count (a "top-up" invoice is still money paid), except the ones R7 marked as duplicates.
+  // An invoice in another currency than agreed is converted at the service-date rate before comparing.
   const overbilledBySub = new Map<string, { n: number; total: number; ratios: number[]; ids: string[] }>();
   for (const o of orders) {
     if (!o.subcontractor_id) continue;
@@ -241,103 +318,93 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
     if (!t) continue;
     const agreedC = c(o.subcontractor_cost);
     const lines = inLines(id);
-    // Each invoice once: duplicates are R7's job, so compare the earliest invoice only.
-    const byInv = groupBy(lines, (l) => String(l.invoice_id));
-    const firstInv = [...byInv.keys()].sort((a, b) => String(invById.get(a)!.issue_date).localeCompare(String(invById.get(b)!.issue_date)) || a.localeCompare(b))[0];
-    if (!firstInv) continue;
-    const invLines = byInv.get(firstInv)!;
+    if (!lines.length) continue;
+    const inAgreed = (l: Row) => {
+      const inv = invById.get(String(l.invoice_id))!;
+      return convC(c(l.amount), String(inv.currency), cur, String(inv.service_date));
+    };
+    const invNos = [...new Set(lines.map((l) => String(invById.get(String(l.invoice_id))!.invoice_no)))];
+    const foreign = lines.some((l) => invById.get(String(l.invoice_id))!.currency !== cur);
 
     // R5 freight above the agreed subcontractor price
-    const billedC = invLines.filter((l) => l.kind === 'freight').reduce((a, l) => a + c(l.amount), 0);
+    const freight = lines.filter((l) => l.kind === 'freight');
+    const billedC = freight.reduce((a, l) => a + inAgreed(l), 0);
     const diff = billedC - agreedC;
     if (diff > tolC(t, agreedC)) {
       const exposure = m(eurC(diff, cur, delivered));
+      const notes: string[] = [];
+      if (invNos.length > 1) notes.push(`a díj ${invNos.length} számlán érkezett (${invNos.join(', ')})`);
+      if (foreign) notes.push(`a számla más devizában érkezett, mint a megállapodás; ${cur}-ra átszámolva a teljesítés napi árfolyamán`);
+      const odd = freight.filter((l) => !/fuvar|fracht|freight/i.test(String(l.description)));
+      if (odd.length) notes.push(`fuvardíjként könyvelt, de nem fuvardíj megnevezésű tétel: ${odd.map((l) => `„${l.description}”`).join(', ')}`);
       push({
         type: 'subcontractor_overbilled', ref_table: 'transport_orders', ref_id: id,
         title: `Alvállalkozói túlszámlázás: ${id} (${sub})`,
         expected_value: m(agreedC), actual_value: m(billedC), difference: m(diff), currency: cur,
-        exposure_eur: exposure, confidence: 0.9,
-        explanation: `A megbízásban rögzített alvállalkozói díj ${fmt(agreedC, cur)}, a ${invById.get(firstInv)!.invoice_no} számla fuvardíja ${fmt(billedC, cur)} (+${((diff / agreedC) * 100).toFixed(1)}%). A tolerancia ${t.amount_tolerance_pct}% / ${fmt(c(t.amount_tolerance_abs), cur)}.`,
-        recommended_action: 'A különbözet visszatartása a kifizetésből, vagy jóváírás kérése.',
+        exposure_eur: exposure, confidence: foreign ? 0.85 : 0.9,
+        explanation: `A megbízásban rögzített alvállalkozói díj ${fmt(agreedC, cur)}, a kiszámlázott fuvardíj összesen ${fmt(billedC, cur)} (+${((diff / agreedC) * 100).toFixed(1)}%). ${notes.length ? notes.join('; ') + '. ' : ''}A tolerancia ${t.amount_tolerance_pct}% / ${fmt(c(t.amount_tolerance_abs), cur)}.`,
+        recommended_action: invNos.length > 1 ? 'A pótszámla kifogásolása; a megállapodott díjon felüli részt ne fizessük ki.' : 'A különbözet visszatartása a kifizetésből, vagy jóváírás kérése.',
         order_id: id, counterparty_id: sub,
-        evidence: [{ source_table: 'transport_orders', source_id: id, field: 'subcontractor_cost' }, ...invLines.filter((l) => l.kind === 'freight').map((l) => ({ source_table: 'invoice_lines', source_id: String(l.id), field: 'amount' }))],
+        evidence: [{ source_table: 'transport_orders', source_id: id, field: 'subcontractor_cost' }, ...freight.map((l) => ({ source_table: 'invoice_lines', source_id: String(l.id), field: 'amount', note: String(invById.get(String(l.invoice_id))!.invoice_no) }))],
       });
-      const s = overbilledBySub.get(sub) ?? { n: 0, total: 0, ratios: [], ids: [] };
-      s.n++; s.total += exposure; s.ratios.push(diff / agreedC); s.ids.push(id);
-      overbilledBySub.set(sub, s);
+      const s2 = overbilledBySub.get(sub) ?? { n: 0, total: 0, ratios: [], ids: [] };
+      s2.n++; s2.total += exposure; s2.ratios.push(diff / agreedC); s2.ids.push(id);
+      overbilledBySub.set(sub, s2);
     }
 
-    // R6 surcharges the contract does not allow, or above the cap
+    // R6 surcharges the contract does not allow, or above the cap (cap is on the sum of allowed surcharges)
     const allowed = (t.allowed_surcharges as string[] | null) ?? [];
     const capPct = Number(t.surcharge_cap_pct);
-    for (const l of invLines.filter((x) => x.kind === 'fuel_surcharge' || x.kind === 'other_surcharge')) {
-      const amtC = c(l.amount);
-      const notAllowed = !allowed.includes(String(l.kind));
-      const overCap = !notAllowed && amtC > Math.round((agreedC * capPct) / 100) + tolC(t, 0);
-      if (!notAllowed && !overCap) continue;
-      const excessC = notAllowed ? amtC : amtC - Math.round((agreedC * capPct) / 100);
+    const capC = Math.round((agreedC * capPct) / 100);
+    const sur = lines.filter((x) => x.kind === 'fuel_surcharge' || x.kind === 'other_surcharge');
+    for (const l of sur.filter((x) => !allowed.includes(String(x.kind)))) {
+      const amtC = inAgreed(l);
       push({
         type: 'unauthorized_surcharge', ref_table: 'transport_orders', ref_id: id,
         title: `Nem szerződött pótdíj: ${l.description} – ${id} (${sub})`,
-        expected_value: notAllowed ? 0 : m(Math.round((agreedC * capPct) / 100)), actual_value: m(amtC), difference: m(excessC), currency: cur,
-        exposure_eur: m(eurC(excessC, cur, delivered)), confidence: 0.9,
-        explanation: notAllowed
-          ? `A ${invById.get(firstInv)!.invoice_no} számlán „${l.description}” tétel szerepel ${fmt(amtC, cur)} összegben, de a ${sub} tarifája ilyen pótdíjat nem enged (engedélyezett: ${allowed.length ? allowed.join(', ') : 'semmi'}).`
-          : `A pótdíj ${fmt(amtC, cur)}, a szerződéses plafon ${capPct}% = ${fmt(Math.round((agreedC * capPct) / 100), cur)}.`,
+        expected_value: 0, actual_value: m(amtC), difference: m(amtC), currency: cur,
+        exposure_eur: m(eurC(amtC, cur, delivered)), confidence: 0.9,
+        explanation: `A ${invById.get(String(l.invoice_id))!.invoice_no} számlán „${l.description}” tétel szerepel ${fmt(amtC, cur)} összegben, de a ${sub} tarifája ilyen pótdíjat nem enged (engedélyezett: ${allowed.length ? allowed.join(', ') : 'semmi'}).`,
         recommended_action: 'A tétel kifogásolása, jóváírás kérése.',
         order_id: id, counterparty_id: sub,
         evidence: [{ source_table: 'invoice_lines', source_id: String(l.id), field: 'kind' }, { source_table: 'tariffs', source_id: String(t.id), field: 'allowed_surcharges' }],
+      });
+    }
+    const okSur = sur.filter((x) => allowed.includes(String(x.kind)));
+    const okC = okSur.reduce((a, l) => a + inAgreed(l), 0);
+    if (okSur.length && okC > capC + tolC(t, 0)) {
+      push({
+        type: 'unauthorized_surcharge', ref_table: 'transport_orders', ref_id: id,
+        title: `Pótdíj a szerződéses plafon fölött – ${id} (${sub})`,
+        expected_value: m(capC), actual_value: m(okC), difference: m(okC - capC), currency: cur,
+        exposure_eur: m(eurC(okC - capC, cur, delivered)), confidence: 0.9,
+        explanation: `A pótdíj összesen ${fmt(okC, cur)} (${((okC / agreedC) * 100).toFixed(1)}%), a szerződéses plafon ${capPct}% = ${fmt(capC, cur)}.`,
+        recommended_action: 'A plafon feletti részt kifogásolni.',
+        order_id: id, counterparty_id: sub,
+        evidence: [...okSur.map((l) => ({ source_table: 'invoice_lines', source_id: String(l.id), field: 'amount' })), { source_table: 'tariffs', source_id: String(t.id), field: 'surcharge_cap_pct' }],
       });
     }
   }
 
   // Pattern insight: a subcontractor that overbills systematically (not counted as extra anomalies)
   const subOrderCount = groupBy(orders.filter((o) => o.subcontractor_id), (o) => String(o.subcontractor_id));
-  for (const [sub, s] of overbilledBySub) {
+  for (const [sub, s2] of overbilledBySub) {
     const n = subOrderCount.get(sub)?.length ?? 0;
-    if (s.n >= 5 && s.n / n >= 0.6) {
-      const avg = (s.ratios.reduce((a, b) => a + b, 0) / s.ratios.length) * 100;
+    if (s2.n >= 5 && s2.n / n >= 0.6) {
+      const avg = (s2.ratios.reduce((a, b) => a + b, 0) / s2.ratios.length) * 100;
       insights.push({
         type: 'systematic_overbilling', title: `${sub} rendszeresen túlszámláz`,
-        detail: `${n} fuvarából ${s.n} számlája a megállapodott díj fölött van, átlagosan +${avg.toFixed(1)}%. Ez nem egyedi hiba, hanem minta: tárgyalni kell a partnerrel.`,
-        exposure_eur: Math.round(s.total * 100) / 100, refs: s.ids,
+        detail: `${n} fuvarából ${s2.n} számlája a megállapodott díj fölött van, átlagosan +${avg.toFixed(1)}%. Ez nem egyedi hiba, hanem minta: tárgyalni kell a partnerrel.`,
+        exposure_eur: Math.round(s2.total * 100) / 100, refs: s2.ids,
       });
     }
   }
-
-  // R7 duplicate subcontractor invoices: same invoice number, or the same order billed again with the same amount
-  const inbound = T.invoices.filter((i) => i.direction === 'inbound' && i.counterparty_type === 'subcontractor');
-  const flagged = new Set<string>();
-  const sig = (invId: string) => (linesByInvoice.get(invId) ?? []).map((l) => `${l.order_id}|${l.kind}|${l.amount}`).sort().join(';');
-  const groups = [
-    ...groupBy(inbound, (i) => `${i.counterparty_id}|no:${i.invoice_no}`).values(),
-    ...groupBy(inbound, (i) => `${i.counterparty_id}|sig:${sig(String(i.id))}`).values(),
-  ];
-  for (const g of groups) {
-    if (g.length < 2) continue;
-    const sorted = [...g].sort((a, b) => String(a.issue_date).localeCompare(String(b.issue_date)) || String(a.id).localeCompare(String(b.id)));
-    const first = sorted[0];
-    for (const dup of sorted.slice(1)) {
-      const id = String(dup.id);
-      if (flagged.has(id)) continue;
-      flagged.add(id);
-      const cur = String(dup.currency);
-      const totalC = c(dup.net_total);
-      const lines = linesByInvoice.get(id) ?? [];
-      const sameNo = dup.invoice_no === first.invoice_no;
-      push({
-        type: 'duplicate_invoice', ref_table: 'invoices', ref_id: id,
-        title: `Duplikált alvállalkozói számla: ${dup.invoice_no} (${dup.counterparty_id})`,
-        expected_value: m(totalC), actual_value: m(totalC * 2), difference: m(totalC), currency: cur,
-        exposure_eur: m(eurC(totalC, cur, String(dup.issue_date))), confidence: sameNo ? 0.97 : 0.85,
-        explanation: sameNo
-          ? `A ${dup.invoice_no} számlaszám kétszer érkezett be (${first.issue_date} és ${dup.issue_date}), azonos tételekkel.`
-          : `A ${dup.invoice_no} számla ugyanazt a fuvart (${lines.map((l) => l.order_id).filter(Boolean).join(', ')}) ugyanazzal az összeggel számlázza, mint a korábbi ${first.invoice_no}. Valószínűleg új számlaszámmal újraküldött számla.`,
-        recommended_action: 'Kifizetés leállítása, a partnertől sztornó kérése.',
-        order_id: lines.find((l) => l.order_id)?.order_id as string ?? null, counterparty_id: String(dup.counterparty_id),
-        evidence: [{ source_table: 'invoices', source_id: String(first.id), note: 'első példány' }, { source_table: 'invoices', source_id: id, note: 'második példány' }],
-      });
-    }
+  if (repaired.length) {
+    insights.push({
+      type: 'order_reference_repaired', title: `${repaired.length} számlasoron eltérő írásmódú fuvarszám`,
+      detail: `Például „${repaired[0].raw}” → ${repaired[0].order}. Az agent betű- és számjegyegyezés alapján párosította őket, ezért nem jelennek meg ki nem számlázott fuvarként. Érdemes a számlázóban javítani.`,
+      exposure_eur: 0, refs: [...new Set(repaired.map((x) => x.order))],
+    });
   }
 
   // ---------- R8: negative margin ----------
@@ -383,21 +450,25 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
   }
 
   // ---------- R10: returnable packaging not returned ----------
-  const returned = new Set(T.warehouse_movements.filter((w) => w.kind === 'packaging_return' && w.ref_movement_id).map((w) => String(w.ref_movement_id)));
+  const returnedQty = new Map<string, number>();
+  for (const w of T.warehouse_movements) if (w.kind === 'packaging_return' && w.ref_movement_id) returnedQty.set(String(w.ref_movement_id), (returnedQty.get(String(w.ref_movement_id)) ?? 0) + Number(w.qty));
   const PACK_VALUE_EUR: Record<string, number> = { 'EUR raklap': 12, Gitterbox: 95, 'KLT 4315': 9, 'GLT 1208': 60 };
   for (const w of T.warehouse_movements) {
     if (w.kind !== 'packaging_out' || !w.expected_return) continue;
-    if (String(w.expected_return) >= asOf || returned.has(String(w.id))) continue;
-    const value = (PACK_VALUE_EUR[String(w.item)] ?? 10) * Number(w.qty);
+    const back = returnedQty.get(String(w.id)) ?? 0;
+    const missing = Number(w.qty) - back;
+    if (String(w.expected_return) >= asOf || missing <= 0) continue;
+    const value = (PACK_VALUE_EUR[String(w.item)] ?? 10) * missing;
+    const returns = T.warehouse_movements.filter((x) => x.kind === 'packaging_return' && x.ref_movement_id === w.id);
     push({
       type: 'missing_packaging_return', ref_table: 'warehouse_movements', ref_id: String(w.id),
-      title: `Nem érkezett vissza: ${w.qty} db ${w.item} (${w.customer_id})`,
-      expected_value: Number(w.qty), actual_value: 0, difference: Number(w.qty), currency: null,
+      title: back ? `Csak részben jött vissza: ${missing} db ${w.item} hiányzik (${w.customer_id})` : `Nem érkezett vissza: ${w.qty} db ${w.item} (${w.customer_id})`,
+      expected_value: Number(w.qty), actual_value: back, difference: missing, currency: null,
       exposure_eur: value, confidence: 0.25, // asset value is an estimate and the boxes may still come back
-      explanation: `${String(w.ts).slice(0, 10)}-én ${w.qty} db ${w.item} ment ki a ${w.customer_id} ügyfélhez, ${w.expected_return}-ig vissza kellett volna érkeznie. Visszavételezés nincs. Becsült érték: ${fmt(value * 100, 'EUR')} (darabár × mennyiség).`,
+      explanation: `${String(w.ts).slice(0, 10)}-én ${w.qty} db ${w.item} ment ki a ${w.customer_id} ügyfélhez, ${w.expected_return}-ig vissza kellett volna érkeznie. ${back ? `Csak ${back} db érkezett vissza.` : 'Visszavételezés nincs.'} A hiányzó ${missing} db becsült értéke ${fmt(value * 100, 'EUR')} (darabár × mennyiség).`,
       recommended_action: 'Visszaszállítás vagy kiszámlázás egyeztetése az ügyféllel.',
       order_id: null, counterparty_id: String(w.customer_id),
-      evidence: [{ source_table: 'warehouse_movements', source_id: String(w.id), field: 'expected_return' }],
+      evidence: [{ source_table: 'warehouse_movements', source_id: String(w.id), field: 'qty' }, ...returns.map((x) => ({ source_table: 'warehouse_movements', source_id: String(x.id), field: 'qty', note: 'visszaérkezett' }))],
     });
   }
 

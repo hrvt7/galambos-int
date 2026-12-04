@@ -104,3 +104,28 @@ describe('edge cases', () => {
     expect(a!.exposure_eur).toBeLessThan(1.5);
   });
 });
+
+describe('hard test (adversarial cases from carrier practice)', async () => {
+  const { hardDataset } = await import('../hard');
+  const hd = hardDataset();
+  const res = run(hd.tables as Tables);
+  const has = (type: string, ref: string) => res.anomalies.some((a) => a.type === type && a.ref_id === ref);
+  for (const k of hd.cases) {
+    if (k.kind === 'anomaly') {
+      it(`${k.code} catches: ${k.category}`, () => {
+        expect(has(k.type!, k.ref_id) || (k.alsoAccept ?? []).some((t) => has(t, k.ref_id)), `${k.ref_id} ${k.note}`).toBe(true);
+      });
+    } else {
+      it(`${k.code} stays silent: ${k.category}`, () => {
+        expect(res.anomalies.filter((a) => a.ref_id === k.ref_id || a.order_id === k.ref_id).map((a) => a.type)).toEqual([]);
+      });
+    }
+  }
+  it('keeps all 148 base anomalies and raises no false alarm', () => {
+    const known = new Set(hd.groundTruth.map((g) => `${g.type}|${g.ref_id}`));
+    const alt = new Set(hd.cases.flatMap((k) => (k.alsoAccept ?? []).map((t) => `${t}|${k.ref_id}`)));
+    expect(res.anomalies.filter((a) => !known.has(`${a.type}|${a.ref_id}`) && !alt.has(`${a.type}|${a.ref_id}`)).map((a) => `${a.type}:${a.ref_id}`)).toEqual([]);
+    const ev = evaluate(res.anomalies, hd.base.groundTruth);
+    expect(ev.byType.reduce((s, t) => s + t.truePositives, 0)).toBe(148);
+  });
+});

@@ -108,7 +108,8 @@ export function hardDataset(seed = 'hard-test-1'): HardDataset {
       const la = linesOf(String(invOf(String(a.id), 'inbound')[0].id)).filter((l) => l.kind === 'freight');
       const lb = linesOf(String(invOf(String(b.id), 'inbound')[0].id)).filter((l) => l.kind === 'freight');
       const head = invOf(String(a.id), 'inbound')[0];
-      const id = addInvoice({ ...head, invoice_no: `${a.subcontractor_id}-GY-${invSeq + 1}`, issue_date: day(String(head.issue_date), 12), service_date: head.service_date }, [...la, ...lb].map((l) => ({ ...l })));
+      const later = [String(head.issue_date), String(invOf(String(b.id), 'inbound')[0].issue_date)].sort()[1]; // re-bills orders that are ALREADY invoiced
+      const id = addInvoice({ ...head, invoice_no: `${a.subcontractor_id}-GY-${invSeq + 1}`, issue_date: day(later, 12), service_date: head.service_date }, [...la, ...lb].map((l) => ({ ...l })));
       add({ category: 'Gyűjtőszámla, ami már egyenként kiszámlázott fuvarokat számláz újra', kind: 'anomaly', type: 'duplicate_invoice', ref_id: id, note: `${a.id} + ${b.id}` });
     }
   }

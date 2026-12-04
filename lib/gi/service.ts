@@ -1,0 +1,147 @@
+// Server-side orchestration for the Galambos Intelligence console: import files → analyze → a compact payload for the UI.
+import { AS_OF, ORG_ID, PERIOD, generateGi } from './generator';
+import { messyExports } from './messy';
+import { parseFile } from './import/parse';
+import { autoMap, importTable, profileColumns, type ImportResult } from './import/pipeline';
+import { ENTITIES } from './import/schema';
+import { toTables } from './import/load';
+import { runRules, type Anomaly, type Insight } from './rules';
+import { evaluate, type EvalResult } from './eval';
+import type { MappingSuggester } from './import/pipeline';
+
+export const TYPE_LABELS: Record<string, string> = {
+  unbilled_waiting_time: 'Ki nem számlázott várakozás',
+  customer_underbilled: 'Alulszámlázott fuvardíj',
+  order_not_invoiced: 'Ki nem számlázott fuvar',
+  date_mismatch: 'Eltérő teljesítési dátum',
+  subcontractor_overbilled: 'Alvállalkozói túlszámlázás',
+  unauthorized_surcharge: 'Nem szerződött pótdíj',
+  duplicate_invoice: 'Duplikált számla',
+  negative_margin: 'Negatív fedezet',
+  missing_pod: 'Hiányzó POD',
+  missing_packaging_return: 'Vissza nem érkezett göngyöleg',
+  repeated_delay: 'Ismétlődő késés',
+  cost_increase: 'Szokatlan költségnövekedés',
+};
+export const TYPE_GROUP: Record<string, 'bevétel' | 'költség' | 'kockázat' | 'működés'> = {
+  unbilled_waiting_time: 'bevétel', customer_underbilled: 'bevétel', order_not_invoiced: 'bevétel',
+  subcontractor_overbilled: 'költség', unauthorized_surcharge: 'költség', duplicate_invoice: 'költség', cost_increase: 'költség',
+  negative_margin: 'kockázat', missing_pod: 'kockázat', date_mismatch: 'kockázat', missing_packaging_return: 'kockázat',
+  repeated_delay: 'működés',
+};
+
+export interface FileReport {
+  file: string;
+  entity: string;
+  entityLabel: string;
+  stats: ImportResult['stats'];
+  mapping: { header: string; field: string | null; source: string }[];
+  missingRequired: string[];
+  errors: { row: number; message: string }[];
+  ms: number;
+}
+export interface ConsolePayload {
+  org: string;
+  period: { from: string; to: string };
+  asOf: string;
+  source: 'generator' | 'import';
+  files: FileReport[];
+  timing: { importMs: number; rulesMs: number };
+  totals: { anomalies: number; exposureEur: number; high: number; recoverableEur: number; rows: number };
+  byType: { type: string; label: string; group: string; count: number; exposureEur: number }[];
+  anomalies: (Anomaly & { label: string; group: string; counterparty: string })[];
+  insights: Insight[];
+  evidenceRows: Record<string, Record<string, unknown>>; // "table:id" → row
+  evaluation: EvalResult | null;
+}
+
+/** Guesses which entity a file holds: the one whose required fields are best covered by its headers. */
+export function detectEntity(raw: { headers: string[]; rows: string[][] }, name: string): string {
+  if (/telemat|gps|event/i.test(name)) return 'shipment_events';
+  const profile = profileColumns({ headers: raw.headers, rows: raw.rows.slice(0, 50) });
+  let best = 'transport_orders', bestScore = -1;
+  for (const def of Object.values(ENTITIES)) {
+    const mapped = new Set(autoMap(def, profile).filter((m) => m.field).map((m) => m.field));
+    const req = def.fields.filter((f) => f.required);
+    const score = req.filter((f) => mapped.has(f.name)).length / req.length + mapped.size * 0.01;
+    if (score > bestScore) [best, bestScore] = [def.entity, score];
+  }
+  return best;
+}
+
+export async function importFiles(files: { name: string; data: Buffer }[], suggest?: MappingSuggester) {
+  const reports: FileReport[] = [];
+  const results: ImportResult[] = [];
+  for (const f of files) {
+    const t0 = performance.now();
+    const raw = await parseFile(f.name, f.data);
+    const entity = detectEntity(raw, f.name);
+    const res = await importTable(raw, { entity, suggest });
+    results.push(res);
+    reports.push({
+      file: f.name, entity, entityLabel: ENTITIES[entity].label, stats: res.stats, missingRequired: res.missingRequired,
+      mapping: res.mapping.map((m) => ({ header: m.header, field: m.field, source: m.source })),
+      errors: res.errors.slice(0, 12).map((e) => ({ row: e.row, message: e.message })), ms: Math.round(performance.now() - t0),
+    });
+  }
+  return { reports, tables: toTables(results, ORG_ID) };
+}
+
+export async function demoFiles() {
+  const f = await messyExports(generateGi());
+  return (['megbizasok.csv', 'telematika.csv', 'dokumentumok.csv', 'szamlak.xlsx'] as const).map((name) => {
+    const d = f[name];
+    return { name, data: typeof d === 'string' ? Buffer.from(d, 'utf8') : d };
+  });
+}
+
+export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'upload'; files?: { name: string; data: Buffer }[]; suggest?: MappingSuggester }): Promise<ConsolePayload> {
+  const ds = generateGi(); // master data (customers, tariffs, FX, fleet costs, warehouse) comes from here in the demo
+  let tables = ds.tables as Record<string, Record<string, unknown>[]>;
+  let reports: FileReport[] = [];
+  const t0 = performance.now();
+  if (opts.mode !== 'generator') {
+    const files = opts.mode === 'demo-files' ? await demoFiles() : opts.files ?? [];
+    const imp = await importFiles(files, opts.suggest);
+    reports = imp.reports;
+    tables = { ...tables, ...imp.tables };
+  }
+  const t1 = performance.now();
+  const res = runRules(tables, { asOf: AS_OF });
+  const t2 = performance.now();
+
+  const names = new Map<string, string>();
+  for (const t of ['customers', 'subcontractors', 'suppliers']) for (const r of tables[t] ?? []) names.set(String(r.id), String(r.name));
+  for (const l of tables.locations ?? []) names.set(String(l.id), String(l.name));
+  const anomalies = res.anomalies.map((a) => ({ ...a, label: TYPE_LABELS[a.type] ?? a.type, group: TYPE_GROUP[a.type] ?? 'működés', counterparty: a.counterparty_id ? `${names.get(a.counterparty_id) ?? a.counterparty_id}` : '' }));
+
+  const byTypeMap = new Map<string, { count: number; exposureEur: number }>();
+  for (const a of anomalies) {
+    const s = byTypeMap.get(a.type) ?? { count: 0, exposureEur: 0 };
+    s.count++; s.exposureEur += a.exposure_eur;
+    byTypeMap.set(a.type, s);
+  }
+  const byType = [...byTypeMap].map(([type, s]) => ({ type, label: TYPE_LABELS[type] ?? type, group: TYPE_GROUP[type] ?? 'működés', count: s.count, exposureEur: Math.round(s.exposureEur) })).sort((a, b) => b.exposureEur - a.exposureEur);
+
+  // Evidence rows the UI can open without another round trip
+  const index = new Map<string, Map<string, Record<string, unknown>>>();
+  const evidenceRows: ConsolePayload['evidenceRows'] = {};
+  for (const a of anomalies) for (const e of a.evidence) {
+    if (!index.has(e.source_table)) index.set(e.source_table, new Map((tables[e.source_table] ?? []).map((r) => [String(r.id), r])));
+    const row = index.get(e.source_table)!.get(e.source_id);
+    if (row) evidenceRows[`${e.source_table}:${e.source_id}`] = row;
+  }
+
+  const exposure = anomalies.reduce((s, a) => s + a.exposure_eur, 0);
+  const recoverable = anomalies.filter((a) => TYPE_GROUP[a.type] === 'bevétel' || TYPE_GROUP[a.type] === 'költség').filter((a) => a.type !== 'cost_increase').reduce((s, a) => s + a.exposure_eur, 0);
+  const rows = ['transport_orders', 'shipment_events', 'documents', 'invoices', 'invoice_lines', 'cost_items', 'warehouse_movements'].reduce((s, t) => s + (tables[t]?.length ?? 0), 0);
+
+  return {
+    org: String(ds.tables.organizations[0].name), period: PERIOD, asOf: AS_OF,
+    source: opts.mode === 'generator' ? 'generator' : 'import', files: reports,
+    timing: { importMs: Math.round(t1 - t0), rulesMs: Math.round(t2 - t1) },
+    totals: { anomalies: anomalies.length, exposureEur: Math.round(exposure), high: anomalies.filter((a) => a.severity === 'high').length, recoverableEur: Math.round(recoverable), rows },
+    byType, anomalies, insights: res.insights, evidenceRows,
+    evaluation: opts.mode === 'upload' ? null : evaluate(res.anomalies, ds.groundTruth, ds.noise),
+  };
+}

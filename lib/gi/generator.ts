@@ -58,6 +58,7 @@ export function generateGi(seed = 'galambos-intelligence-2026'): GiDataset {
   const pad = (n: number, w: number) => String(n).padStart(w, '0');
   const cents = (x: number) => Math.round(x * 100);
   const money = (c: number) => (c / 100).toFixed(2);
+  const cap = (iso: string) => (iso > AS_OF ? AS_OF : iso);
   const day = (iso: string, add = 0) => {
     const d = new Date(`${iso.slice(0, 10)}T00:00:00Z`);
     d.setUTCDate(d.getUTCDate() + add);
@@ -292,13 +293,13 @@ export function generateGi(seed = 'galambos-intelligence-2026'): GiDataset {
     }
 
     // Documents
-    T.documents.push({ id: `DOC-${pad(++docSeq, 5)}`, org_id: ORG_ID, order_id: o.id, kind: 'CMR', doc_no: `CMR-${o.id.slice(-5)}`, delivery_date: o.delivery, received_at: day(o.delivery, int(0, 2)), signed: true, remarks: null, confidence: '1.000' });
+    T.documents.push({ id: `DOC-${pad(++docSeq, 5)}`, org_id: ORG_ID, order_id: o.id, kind: 'CMR', doc_no: `CMR-${o.id.slice(-5)}`, delivery_date: o.delivery, received_at: cap(day(o.delivery, int(0, 2))), signed: true, remarks: null, confidence: '1.000' });
     if (missingPod.has(o.id)) {
       gt.push({ type: 'missing_pod', ref_table: 'transport_orders', ref_id: o.id, expected: 'aláírt POD 7 napon belül', actual: 'nincs POD', note: '' });
     } else {
       const late = latePodNoise.has(o.id);
       if (late) noise.push({ type: 'late_pod_within_due', ref_id: o.id, note: 'POD 4–6 nap késéssel, a 7 napos határidőn belül' });
-      T.documents.push({ id: `DOC-${pad(++docSeq, 5)}`, org_id: ORG_ID, order_id: o.id, kind: 'POD', doc_no: `POD-${o.id.slice(-5)}`, delivery_date: o.delivery, received_at: day(o.delivery, late ? int(4, 6) : int(0, 3)), signed: true, remarks: dWait > 120 ? `Várakozás ${dWait} perc` : null, confidence: '1.000' });
+      T.documents.push({ id: `DOC-${pad(++docSeq, 5)}`, org_id: ORG_ID, order_id: o.id, kind: 'POD', doc_no: `POD-${o.id.slice(-5)}`, delivery_date: o.delivery, received_at: cap(day(o.delivery, late ? int(4, 6) : int(0, 3))), signed: true, remarks: dWait > 120 ? `Várakozás ${dWait} perc` : null, confidence: '1.000' });
     }
 
     // Outbound (customer) invoice
@@ -323,8 +324,8 @@ export function generateGi(seed = 'galambos-intelligence-2026'): GiDataset {
           lines.push({ order_id: o.id, kind: 'waiting', description: `Várakozás ${wPick.hours + wDel.hours} óra`, quantity: String(wPick.hours + wDel.hours), unit_price: String(custTar.wait_rate_per_hour), amount: money(totalWaitC) });
         }
       }
-      const issue = day(o.delivery, int(1, 5));
-      const service = dateMismatch.has(o.id) ? day(o.delivery, int(4, 9)) : o.delivery;
+      const issue = (() => { const d = day(o.delivery, int(1, 5)); return d > AS_OF ? AS_OF : d; })();
+      const service = dateMismatch.has(o.id) ? cap(day(o.delivery, int(4, 9))) : o.delivery;
       if (dateMismatch.has(o.id)) gt.push({ type: 'date_mismatch', ref_table: 'transport_orders', ref_id: o.id, expected: o.delivery, actual: service, note: 'A számla teljesítési dátuma eltér a CMR lerakási dátumától' });
       addInvoice({ direction: 'outbound', counterparty_type: 'customer', counterparty_id: o.cust.id, invoice_no: `NV-2026-${pad(invSeq + 1, 5)}`, issue_date: issue, service_date: service, currency: o.cust.currency }, lines);
     }
@@ -354,13 +355,14 @@ export function generateGi(seed = 'galambos-intelligence-2026'): GiDataset {
       }
       subInvNo[o.sub.id] = (subInvNo[o.sub.id] ?? 0) + 1;
       const invNo = `${o.sub.id}-2026-${pad(subInvNo[o.sub.id], 4)}`;
-      const issue = day(o.delivery, int(3, 15));
+      const issueRaw = day(o.delivery, int(3, 15));
+      const issue = issueRaw > AS_OF ? AS_OF : issueRaw; // nothing is dated after the analysis day
       const inv = { direction: 'inbound', counterparty_type: 'subcontractor', counterparty_id: o.sub.id, invoice_no: invNo, issue_date: issue, service_date: o.delivery, currency: o.sub.currency };
       const firstId = addInvoice(inv, lines);
       if (dupExact.has(o.id) || dupReissue.has(o.id)) {
         const reissue = dupReissue.has(o.id);
         if (reissue) subInvNo[o.sub.id]++;
-        const dupId = addInvoice({ ...inv, invoice_no: reissue ? `${o.sub.id}-2026-${pad(subInvNo[o.sub.id], 4)}` : invNo, issue_date: day(issue, int(5, 20)) }, lines.map((l) => ({ ...l })));
+        const dupId = addInvoice({ ...inv, invoice_no: reissue ? `${o.sub.id}-2026-${pad(subInvNo[o.sub.id], 4)}` : invNo, issue_date: (() => { const d = day(issue, int(5, 20)); return d > AS_OF ? AS_OF : d; })() }, lines.map((l) => ({ ...l })));
         gt.push({ type: 'duplicate_invoice', ref_table: 'invoices', ref_id: dupId, expected: '1 számla', actual: `2 számla (${firstId})`, note: reissue ? 'új számlaszámmal újraküldve' : 'azonos számlaszám kétszer' });
       }
     }
@@ -375,7 +377,7 @@ export function generateGi(seed = 'galambos-intelligence-2026'): GiDataset {
     weeks.set(monday, (weeks.get(monday) ?? 0) + cents(Number(c.amount)));
   }
   for (const [monday, sumC] of [...weeks].sort()) {
-    addInvoice({ direction: 'inbound', counterparty_type: 'supplier', counterparty_id: 'SUP-FUEL', invoice_no: `FC-${monday}`, issue_date: day(monday, 8), service_date: day(monday, 6), currency: 'EUR' }, [{ order_id: null, kind: 'fuel', description: `Üzemanyagkártya, ${monday} hét`, quantity: '1', unit_price: money(sumC), amount: money(sumC) }]);
+    addInvoice({ direction: 'inbound', counterparty_type: 'supplier', counterparty_id: 'SUP-FUEL', invoice_no: `FC-${monday}`, issue_date: day(monday, 8) > AS_OF ? AS_OF : day(monday, 8), service_date: day(monday, 6) > AS_OF ? AS_OF : day(monday, 6), currency: 'EUR' }, [{ order_id: null, kind: 'fuel', description: `Üzemanyagkártya, ${monday} hét`, quantity: '1', unit_price: money(sumC), amount: money(sumC) }]);
   }
   const months = ['2026-06', '2026-07', '2026-08', '2026-09', '2026-10', '2026-11'];
   for (const m of months) {

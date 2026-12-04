@@ -1,7 +1,7 @@
 // Server-side orchestration for the Galambos Intelligence console: import files → analyze → a compact payload for the UI.
 import { AS_OF, ORG_ID, PERIOD, generateGi } from './generator';
 import { messyExports } from './messy';
-import { parseFile } from './import/parse';
+import { parseFileTables } from './import/parse';
 import { autoMap, importTable, profileColumns, type ImportResult } from './import/pipeline';
 import { ENTITIES } from './import/schema';
 import { toTables } from './import/load';
@@ -99,20 +99,25 @@ export async function importFiles(files: { name: string; data: Buffer }[], sugge
   const reports: FileReport[] = [];
   const results: ImportResult[] = [];
   for (const f of files) {
+    const tables = await parseFileTables(f.name, f.data);
+    // a workbook can hold several exports, one per sheet: each sheet is imported on its own
+    for (const raw of tables) await importOne(raw, tables.length > 1 && raw.sheet ? `${f.name} › ${raw.sheet}` : f.name);
+  }
+  return { reports, tables: toTables(results, ORG_ID) };
+
+  async function importOne(raw: Awaited<ReturnType<typeof parseFileTables>>[number], name: string) {
     const t0 = performance.now();
-    const raw = await parseFile(f.name, f.data);
-    const entity = detectEntity(raw, f.name);
+    const entity = detectEntity(raw, name);
     const res = await importTable(raw, { entity, suggest, suggestValues });
     results.push(res);
     reports.push({
-      file: f.name, entity, entityLabel: ENTITIES[entity].label, stats: res.stats, missingRequired: res.missingRequired,
+      file: name, entity, entityLabel: ENTITIES[entity].label, stats: res.stats, missingRequired: res.missingRequired,
       mapping: res.mapping.map((m) => ({ header: m.header, field: m.field, source: m.source, aiValues: m.aiValues })),
       errors: res.errors.slice(0, 12).map((e) => ({ row: e.row, message: e.message })), ms: Math.round(performance.now() - t0),
     });
     onFile?.(reports[reports.length - 1]);
     await new Promise((r) => setImmediate(r)); // let the stream flush between files
   }
-  return { reports, tables: toTables(results, ORG_ID) };
 }
 
 export async function demoFiles() {

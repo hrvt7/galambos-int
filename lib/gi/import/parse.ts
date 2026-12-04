@@ -74,29 +74,46 @@ export function parseCsv(input: string, delimiter?: string): RawTable {
   return { ...splitHeader(out), delimiter: d };
 }
 
-/** Reads the first non-empty worksheet. Dates come back as ISO, numbers as plain strings. */
-export async function parseXlsx(buf: ArrayBuffer | Buffer): Promise<RawTable> {
+const xlsxCell = (v: ExcelJS.CellValue): string => {
+  if (v == null) return '';
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v === 'object') {
+    if ('result' in v) return xlsxCell(v.result as ExcelJS.CellValue);
+    if ('richText' in v) return v.richText.map((t) => t.text).join('');
+    if ('text' in v) return String(v.text);
+  }
+  return String(v);
+};
+
+/** Every worksheet that holds a table (a header of at least two columns and at least one data row), in workbook
+ *  order. Notes or cover sheets are skipped. Dates come back as ISO, numbers as plain strings. */
+export async function parseXlsxSheets(buf: ArrayBuffer | Buffer): Promise<RawTable[]> {
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(buf as ArrayBuffer);
-  const ws = wb.worksheets.find((w) => w.actualRowCount > 0);
-  if (!ws) return { headers: [], rows: [] };
-  const cell = (v: ExcelJS.CellValue): string => {
-    if (v == null) return '';
-    if (v instanceof Date) return v.toISOString();
-    if (typeof v === 'object') {
-      if ('result' in v) return cell(v.result as ExcelJS.CellValue);
-      if ('richText' in v) return v.richText.map((t) => t.text).join('');
-      if ('text' in v) return String(v.text);
-    }
-    return String(v);
-  };
-  const all: string[][] = [];
-  ws.eachRow({ includeEmpty: false }, (r) => {
-    const vals: string[] = [];
-    for (let c = 1; c <= ws.columnCount; c++) vals.push(cell(r.getCell(c).value));
-    all.push(vals);
-  });
-  return { ...splitHeader(all), sheet: ws.name };
+  const out: RawTable[] = [];
+  for (const ws of wb.worksheets) {
+    if (ws.actualRowCount === 0) continue;
+    const all: string[][] = [];
+    ws.eachRow({ includeEmpty: false }, (r) => {
+      const vals: string[] = [];
+      for (let c = 1; c <= ws.columnCount; c++) vals.push(xlsxCell(r.getCell(c).value));
+      if (vals.some((x) => x.trim())) all.push(vals);
+    });
+    const t = { ...splitHeader(all), sheet: ws.name };
+    if (t.headers.filter((h) => h).length >= 2 && t.rows.length >= 1) out.push(t);
+  }
+  return out;
+}
+
+/** The first table of a workbook (kept for callers that expect one table per file). */
+export async function parseXlsx(buf: ArrayBuffer | Buffer): Promise<RawTable> {
+  return (await parseXlsxSheets(buf))[0] ?? { headers: [], rows: [] };
+}
+
+/** All tables of a file: one for a CSV, one per table-holding worksheet for an XLSX. */
+export async function parseFileTables(name: string, data: Buffer): Promise<RawTable[]> {
+  if (/\.xlsx$/i.test(name)) return parseXlsxSheets(data);
+  return [await parseFile(name, data)];
 }
 
 export async function parseFile(name: string, data: Buffer): Promise<RawTable> {

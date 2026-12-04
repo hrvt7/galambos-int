@@ -28,7 +28,10 @@ function fakeAssistant(): MessagesClient {
 
 export async function POST(req: Request) {
   if (!(await isAuthed())) return new Response('Unauthorized', { status: 401 });
-  const body = (await req.json().catch(() => ({}))) as { question?: string; history?: { q: string; a: string }[] };
+  const body = (await req.json().catch(() => ({}))) as { question?: string; dataset?: string; history?: { q: string; a: string }[] };
+  // The assistant only knows the demo dataset. Answering about an uploaded dataset from demo data would be wrong, so the
+  // caller has to state which dataset it is asking about; anything else is refused here, not just hidden in the UI.
+  if (body.dataset !== 'demo') return Response.json({ error: 'Az asszisztens jelenleg csak a demó adatkészleten érhető el; feltöltött adatról nem tud válaszolni.' }, { status: 409 });
   const question = String(body.question ?? '').trim().slice(0, 600);
   if (!question) return Response.json({ error: 'Üres kérdés.' }, { status: 400 });
   const fake = process.env.DEMO_FAKE_AI === '1' && process.env.NODE_ENV !== 'production';

@@ -32,6 +32,15 @@ export interface Anomaly {
   order_id: string | null;
   counterparty_id: string | null;
   evidence: Evidence[];
+  /** Money the company owes back (its own double-issued invoice), not money it can recover. */
+  liability?: boolean;
+}
+/** A row a rule could not check, with the reason. "No anomaly" must never hide "could not verify". */
+export interface Unchecked {
+  ref_table: string;
+  ref_id: string;
+  reason: 'no_customer_tariff' | 'no_subcontractor_tariff' | 'no_fx_rate';
+  detail: string;
 }
 export interface Insight {
   type: string;
@@ -47,6 +56,10 @@ export interface RuleResult {
   rule_version: string;
   anomalies: Anomaly[];
   insights: Insight[];
+  unchecked: Unchecked[];
+}
+class FxMissing extends Error {
+  constructor(public day: string) { super(`no FX rate around ${day}`); }
 }
 
 // ---------- helpers ----------
@@ -87,6 +100,16 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
   const { asOf } = opts;
   const out: Anomaly[] = [];
   const insights: Insight[] = [];
+  const uncheckedByKey = new Map<string, Unchecked>();
+  const skip = (ref_table: string, ref_id: string, reason: Unchecked['reason'], detail: string) => {
+    const k = `${reason}|${ref_table}|${ref_id}`;
+    if (!uncheckedByKey.has(k)) uncheckedByKey.set(k, { ref_table, ref_id, reason, detail });
+  };
+  /** A missing FX rate stops the check of that one row, not the whole analysis. */
+  const fxSkip = (e: unknown, ref_table: string, ref_id: string) => {
+    if (!(e instanceof FxMissing)) throw e;
+    skip(ref_table, ref_id, 'no_fx_rate', `Nincs HUF/EUR árfolyam ${e.day} körül (10 napon belül).`);
+  };
 
   // ---- indexes ----
   const fx = new Map(T.fx_rates.map((r) => [String(r.day), Number(r.huf_per_eur)]));
@@ -95,7 +118,7 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
       const v = fx.get(dayAdd(d, -i));
       if (v) return v;
     }
-    throw new Error(`no FX rate around ${d}`);
+    throw new FxMissing(d);
   };
   const eurC = (cents: number, cur: string, d: string) => (cur === 'EUR' ? cents : Math.round(cents / fxOn(d)));
   const tariff = new Map(T.tariffs.map((t) => [String(t.party_id), t]));
@@ -165,7 +188,7 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
       const sorted = [...invs].sort((a, b) => String(a.issue_date).localeCompare(String(b.issue_date)) || String(a.id).localeCompare(String(b.id)));
       const seen = new Map<string, { inv: Row; amountC: number }[]>(); // "order|kind" → earlier lines
       const seenNo = new Map<string, Row>();
-      for (const inv of sorted) {
+      for (const inv of sorted) { try {
         const id = String(inv.id);
         const ls = (linesByInvoice.get(id) ?? []).filter((l) => l.order_id);
         const matches = ls.map((l) => (seen.get(`${orderOf(l)}|${l.kind}`) ?? []).find((x) => x.inv.currency === inv.currency && near(c(l.amount), x.amountC)));
@@ -197,20 +220,21 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
           exposure_eur: m(eurC(totalC, cur, String(inv.issue_date))), confidence: sameNo ? 0.97 : firsts.length > 1 ? 0.8 : 0.85,
           explanation: how + (outbound ? ' A vevő kétszer kapta meg ugyanazt a tételt: reklamáció és bizalomvesztés lesz belőle.' : ''),
           recommended_action: outbound ? 'Sztornó számla a vevőnek, mielőtt észreveszi; a kétszeri kiállítás okát a számlázásban megkeresni.' : 'Kifizetés leállítása, a partnertől sztornó kérése.',
-          order_id: orderIds[0] ?? null, counterparty_id: String(inv.counterparty_id),
+          order_id: orderIds[0] ?? null, counterparty_id: String(inv.counterparty_id), ...(outbound ? { liability: true } : {}),
           evidence: [...firsts.map((f) => ({ source_table: 'invoices', source_id: String(f.id), note: 'korábbi számla' })), { source_table: 'invoices', source_id: id, note: 'ismételt számla' }],
         });
-      }
+      } catch (e) { fxSkip(e, 'invoices', String(inv.id)); } }
     }
   }
 
   // ---------- R1–R4: customer billing (revenue leakage) ----------
-  for (const o of orders) {
+  for (const o of orders) { try {
     const id = String(o.id);
     const cur = String(o.customer_currency);
     const t = tariff.get(String(o.customer_id));
     const delivered = deliveredOn(id);
-    if (!t || !delivered) continue;
+    if (!t) { skip('transport_orders', id, 'no_customer_tariff', `Nincs tarifa a(z) ${o.customer_id} ügyfélhez: a számlázás, a várakozási díj és a POD-határidő nem ellenőrizhető.`); continue; }
+    if (!delivered) continue;
     const lines = outLines(id);
     const priceC = c(o.customer_price);
 
@@ -302,20 +326,20 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
         });
       }
     }
-  }
+  } catch (e) { fxSkip(e, 'transport_orders', String(o.id)); } }
 
   // ---------- R5–R6: subcontractor invoices (cost leakage) ----------
   // All invoices of an order count (a "top-up" invoice is still money paid), except the ones R7 marked as duplicates.
   // An invoice in another currency than agreed is converted at the service-date rate before comparing.
   const overbilledBySub = new Map<string, { n: number; total: number; ratios: number[]; ids: string[] }>();
-  for (const o of orders) {
+  for (const o of orders) { try {
     if (!o.subcontractor_id) continue;
     const id = String(o.id);
     const sub = String(o.subcontractor_id);
     const t = tariff.get(sub);
     const cur = String(o.subcontractor_currency);
     const delivered = deliveredOn(id) ?? String(o.planned_pickup);
-    if (!t) continue;
+    if (!t) { skip('transport_orders', id, 'no_subcontractor_tariff', `Nincs tarifa a(z) ${sub} alvállalkozóhoz: a számlája és a pótdíjai nem ellenőrizhetők.`); continue; }
     const agreedC = c(o.subcontractor_cost);
     const lines = inLines(id);
     if (!lines.length) continue;
@@ -384,7 +408,7 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
         evidence: [...okSur.map((l) => ({ source_table: 'invoice_lines', source_id: String(l.id), field: 'amount' })), { source_table: 'tariffs', source_id: String(t.id), field: 'surcharge_cap_pct' }],
       });
     }
-  }
+  } catch (e) { fxSkip(e, 'transport_orders', String(o.id)); } }
 
   // Pattern insight: a subcontractor that overbills systematically (not counted as extra anomalies)
   const subOrderCount = groupBy(orders.filter((o) => o.subcontractor_id), (o) => String(o.subcontractor_id));
@@ -408,7 +432,7 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
   }
 
   // ---------- R8: negative margin ----------
-  for (const o of orders) {
+  for (const o of orders) { try {
     if (!o.subcontractor_id) continue;
     const id = String(o.id);
     const d = String(o.planned_pickup);
@@ -426,10 +450,10 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
         evidence: [{ source_table: 'transport_orders', source_id: id, field: 'customer_price' }, { source_table: 'transport_orders', source_id: id, field: 'subcontractor_cost' }],
       });
     }
-  }
+  } catch (e) { fxSkip(e, 'transport_orders', String(o.id)); } }
 
   // ---------- R9: missing proof of delivery ----------
-  for (const o of orders) {
+  for (const o of orders) { try {
     const id = String(o.id);
     const delivered = deliveredOn(id);
     const t = tariff.get(String(o.customer_id));
@@ -447,7 +471,7 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
       order_id: id, counterparty_id: String(o.customer_id),
       evidence: [{ source_table: 'shipment_events', source_id: String(ev(id, 'delivered')!.id), field: 'ts' }],
     });
-  }
+  } catch (e) { fxSkip(e, 'transport_orders', String(o.id)); } }
 
   // ---------- R10: returnable packaging not returned ----------
   const returnedQty = new Map<string, number>();
@@ -516,5 +540,6 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
   }
 
   out.sort((a, b) => b.priority - a.priority || a.ref_id.localeCompare(b.ref_id));
-  return { rule_version: RULE_VERSION, anomalies: out, insights };
+  const unchecked = [...uncheckedByKey.values()].sort((a, b) => a.reason.localeCompare(b.reason) || a.ref_id.localeCompare(b.ref_id));
+  return { rule_version: RULE_VERSION, anomalies: out, insights, unchecked };
 }

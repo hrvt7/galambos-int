@@ -43,7 +43,7 @@ export default function AskPanel({ onRef }: { onRef: (ref: string) => void }) {
     setTurns((ts) => [...ts, { q: text, steps: [], busy: true }]);
     const patch = (f: (t: Turn) => Turn) => setTurns((ts) => ts.map((t, i) => (i === ts.length - 1 ? f(t) : t)));
     try {
-      const res = await fetch('/api/gi/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question: text, history }) });
+      const res = await fetch('/api/gi/ask', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question: text, history, dataset: 'demo' }) });
       if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error ?? res.statusText);
       const reader = res.body.getReader();
       const dec = new TextDecoder();

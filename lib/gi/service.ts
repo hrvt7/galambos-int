@@ -5,7 +5,7 @@ import { parseFile } from './import/parse';
 import { autoMap, importTable, profileColumns, type ImportResult } from './import/pipeline';
 import { ENTITIES } from './import/schema';
 import { toTables } from './import/load';
-import { runRules, type Anomaly, type Insight } from './rules';
+import { runRules, type Anomaly, type Insight, type Unchecked } from './rules';
 import { evaluate, type EvalResult } from './eval';
 import type { MappingSuggester, ValueSuggester } from './import/pipeline';
 
@@ -28,6 +28,15 @@ export const TYPE_GROUP: Record<string, 'bevétel' | 'költség' | 'kockázat' |
   subcontractor_overbilled: 'költség', unauthorized_surcharge: 'költség', duplicate_invoice: 'költség', cost_increase: 'költség',
   negative_margin: 'kockázat', missing_pod: 'kockázat', date_mismatch: 'kockázat', missing_packaging_return: 'kockázat',
   repeated_delay: 'működés',
+};
+
+/** Money that can actually come back: unbilled revenue and overpaid cost. An own double-issued invoice is a liability. */
+export const isRecoverable = (a: Pick<Anomaly, 'type' | 'liability'>) =>
+  (TYPE_GROUP[a.type] === 'bevétel' || TYPE_GROUP[a.type] === 'költség') && a.type !== 'cost_increase' && !a.liability;
+export const UNCHECKED_LABELS: Record<Unchecked['reason'], string> = {
+  no_customer_tariff: 'Nincs tarifa az ügyfélhez',
+  no_subcontractor_tariff: 'Nincs tarifa az alvállalkozóhoz',
+  no_fx_rate: 'Nincs árfolyam a dátumra',
 };
 
 export interface FileReport {
@@ -62,7 +71,9 @@ export interface ConsolePayload {
   source: 'generator' | 'import';
   files: FileReport[];
   timing: { importMs: number; rulesMs: number };
-  totals: { anomalies: number; exposureEur: number; high: number; recoverableEur: number; rows: number };
+  totals: { anomalies: number; exposureEur: number; high: number; recoverableEur: number; creditNoteEur: number; rows: number };
+  /** Rows the rules could not check (missing tariff or FX rate). Zero on the complete demo dataset. */
+  unchecked: { total: number; byReason: { reason: string; label: string; count: number; examples: string[]; detail: string }[] };
   byType: { type: string; label: string; group: string; count: number; exposureEur: number }[];
   anomalies: (Anomaly & { label: string; group: string; counterparty: string })[];
   insights: Insight[];
@@ -171,7 +182,16 @@ export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'u
   };
 
   const exposure = anomalies.reduce((s, a) => s + a.exposure_eur, 0);
-  const recoverable = anomalies.filter((a) => TYPE_GROUP[a.type] === 'bevétel' || TYPE_GROUP[a.type] === 'költség').filter((a) => a.type !== 'cost_increase').reduce((s, a) => s + a.exposure_eur, 0);
+  const recoverable = anomalies.filter(isRecoverable).reduce((s, a) => s + a.exposure_eur, 0);
+  const creditNote = anomalies.filter((a) => a.liability).reduce((s, a) => s + a.exposure_eur, 0);
+  const reasons = [...new Set(res.unchecked.map((u) => u.reason))];
+  const unchecked = {
+    total: new Set(res.unchecked.map((u) => `${u.ref_table}:${u.ref_id}`)).size,
+    byReason: reasons.map((r) => {
+      const xs = res.unchecked.filter((u) => u.reason === r);
+      return { reason: r, label: UNCHECKED_LABELS[r], count: xs.length, examples: xs.slice(0, 5).map((u) => u.ref_id), detail: xs[0].detail };
+    }),
+  };
   const rows = ['transport_orders', 'shipment_events', 'documents', 'invoices', 'invoice_lines', 'cost_items', 'warehouse_movements'].reduce((s, t) => s + (tables[t]?.length ?? 0), 0);
 
   const payload: ConsolePayload = {
@@ -179,7 +199,8 @@ export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'u
     org: String(ds.tables.organizations[0].name), period: PERIOD, asOf: AS_OF,
     source: opts.mode === 'generator' ? 'generator' : 'import', files: reports,
     timing: { importMs: Math.round(t1 - t0), rulesMs: Math.round(t2 - t1) },
-    totals: { anomalies: anomalies.length, exposureEur: Math.round(exposure), high: anomalies.filter((a) => a.severity === 'high').length, recoverableEur: Math.round(recoverable), rows },
+    totals: { anomalies: anomalies.length, exposureEur: Math.round(exposure), high: anomalies.filter((a) => a.severity === 'high').length, recoverableEur: Math.round(recoverable), creditNoteEur: Math.round(creditNote), rows },
+    unchecked,
     byType, anomalies, insights: res.insights, evidenceRows,
     evaluation: opts.mode === 'upload' ? null : evaluate(res.anomalies, ds.groundTruth, ds.noise),
   };

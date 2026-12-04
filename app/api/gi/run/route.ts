@@ -7,7 +7,8 @@ import { aiSuggester, aiValueSuggester } from '../../../../lib/gi/import/ai-sugg
 export const runtime = 'nodejs';
 export const maxDuration = 120;
 
-const MAX_FILE = 15 * 1024 * 1024;
+// The hosting platform rejects request bodies above ~4.5 MB before this code runs, so the limit is on the whole upload.
+const MAX_TOTAL = 4 * 1024 * 1024;
 const MAX_FILES = 8;
 
 export async function POST(req: Request) {
@@ -21,8 +22,8 @@ export async function POST(req: Request) {
     const list = form.getAll('files').filter((f): f is File => f instanceof File && f.size > 0);
     if (!list.length) return Response.json({ error: 'Nincs feltöltött fájl.' }, { status: 400 });
     if (list.length > MAX_FILES) return Response.json({ error: `Legfeljebb ${MAX_FILES} fájl tölthető fel egyszerre.` }, { status: 413 });
+    if (list.reduce((s, f) => s + f.size, 0) > MAX_TOTAL) return Response.json({ error: 'A feltöltött fájlok együtt legfeljebb 4 MB-ot tehetnek ki. Töltsd fel kevesebb fájllal vagy rövidebb időszakkal.' }, { status: 413 });
     for (const f of list) {
-      if (f.size > MAX_FILE) return Response.json({ error: `${f.name}: legfeljebb 15 MB lehet.` }, { status: 413 });
       if (!/\.(csv|txt|xlsx)$/i.test(f.name)) return Response.json({ error: `${f.name}: CSV vagy XLSX fájlt várunk.` }, { status: 415 });
       files.push({ name: f.name, data: Buffer.from(await f.arrayBuffer()) });
     }

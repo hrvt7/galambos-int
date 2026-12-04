@@ -57,6 +57,10 @@ export default function Console() {
   useEffect(() => { window.scrollTo({ top: 0 }); }, [tab, phase]);
 
   async function run(mode: 'demo-files' | 'upload') {
+    if (mode === 'upload') {
+      const total = Array.from(fileRef.current?.files ?? []).reduce((s, f) => s + f.size, 0);
+      if (total > 4 * 1024 * 1024) { setErr(`A kiválasztott fájlok együtt ${(total / 1024 / 1024).toFixed(1).replace('.', ',')} MB; legfeljebb 4 MB tölthető fel egyszerre.`); return; }
+    }
     setPhase('running'); setErr(null); setSel(null); setData(null); setLive(emptyLive()); setLog([]); setStatus({});
     say(mode === 'demo-files' ? 'Agent indul · 6 demó export: fuvarszervező, telematika, archívum, számlázó, költségek, raktár' : 'Agent indul · feltöltött exportok');
     const fd = new FormData();
@@ -240,10 +244,21 @@ export default function Console() {
           <section className="gx-ov">
             <div className="gx-kpis">
               <Kpi accent k="Visszanyerhető pénz" v={eur(data.totals.recoverableEur)} s="ki nem számlázott bevétel + túlfizetett költség" />
-              <Kpi k="Kockázatban" v={eur(data.totals.exposureEur - data.totals.recoverableEur)} s="hiányzó POD, göngyöleg, költségnövekedés · becsült" />
+              <Kpi k="Kockázatban" v={eur(data.totals.exposureEur - data.totals.recoverableEur - data.totals.creditNoteEur)} s="hiányzó POD, göngyöleg, költségnövekedés · becsült" />
               <Kpi k="Magas prioritás" v={`${data.totals.high}`} s={`${data.totals.anomalies} eltérésből`} bar={[data.flow.severity.high, data.flow.severity.medium, data.flow.severity.low]} />
               <Kpi k="Feldolgozott sor" v={num(data.totals.rows)} s={`${data.source === 'import' ? `beolvasás ${(data.timing.importMs / 1000).toFixed(1).replace('.', ',')} mp · ` : ''}elemzés ${data.timing.rulesMs} ms`} />
             </div>
+            {data.unchecked.total > 0 && (
+              <div className="gx-note warn" role="status">
+                <b>{num(data.unchecked.total)} sor nem ellenőrizhető.</b> Ezeknél a „nincs eltérés” nem azt jelenti, hogy rendben vannak.
+                <ul>{data.unchecked.byReason.map((r) => <li key={r.reason}><b>{r.label}</b> · {num(r.count)} sor (pl. {r.examples.slice(0, 3).join(', ')}). {r.detail}</li>)}</ul>
+              </div>
+            )}
+            {data.totals.creditNoteEur > 0 && (
+              <div className="gx-note" role="status">
+                <b>Jóváírandó a vevőknek: {eur(data.totals.creditNoteEur)}.</b> Saját, kétszer kiállított vevői számlák. Ez nem visszanyerhető pénz, ezért nincs benne a fenti összegben.
+              </div>
+            )}
             <div className="gx-panel flowpanel done">
               <div className="ph"><h3>Elemzési folyamat</h3><span className="muted">Kattints egy csoportra vagy prioritásra</span></div>
               <FlowGraph nodes={graph.nodes} edges={graph.edges} />

@@ -288,3 +288,7 @@ body:has(.gx) { background: #050607; }
 .ask-in button { width: 42px; border-radius: 12px; background: var(--ac) !important; color: #04140b !important; font-weight: 700; font-size: 18px; }
 .ask-in button:disabled { opacity: .35; }
 @media (max-width: 760px) { .ask-fab { bottom: 84px; right: 14px; padding: 11px 15px; } }
+
+.gx-note { margin: 0 0 14px; padding: 10px 14px; border: 1px solid var(--line, rgba(255,255,255,.12)); border-radius: 10px; font-size: 13px; line-height: 1.5; }
+.gx-note.warn { border-color: var(--mid); }
+.gx-note ul { margin: 6px 0 0; padding-left: 18px; }

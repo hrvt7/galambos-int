@@ -35,6 +35,12 @@ const LINE_KINDS: Record<string, string> = {
   other_surcharge: 'other_surcharge', 'egyeb potdij': 'other_surcharge', potdij: 'other_surcharge', zuschlag: 'other_surcharge',
   fuel: 'fuel', uzemanyag: 'fuel', toll: 'toll', utdij: 'toll', maut: 'toll', maintenance: 'maintenance', szerviz: 'maintenance', javitas: 'maintenance',
 };
+const DOC_TYPES: Record<string, string> = {
+  invoice: 'invoice', szamla: 'invoice', normal: 'invoice', rechnung: 'invoice', eredeti: 'invoice',
+  credit_note: 'credit_note', 'credit note': 'credit_note', sztorno: 'credit_note', storno: 'credit_note', jovairo: 'credit_note',
+  jovairas: 'credit_note', 'jovairo szamla': 'credit_note', helyesbito: 'credit_note', 'helyesbito szamla': 'credit_note',
+  gutschrift: 'credit_note', stornorechnung: 'credit_note',
+};
 const DIRECTIONS: Record<string, string> = {
   outbound: 'outbound', kimeno: 'outbound', vevoi: 'outbound', ausgang: 'outbound', ausgangsrechnung: 'outbound',
   inbound: 'inbound', bejovo: 'inbound', szallitoi: 'inbound', eingang: 'inbound', eingangsrechnung: 'inbound',
@@ -103,6 +109,8 @@ export const ENTITIES: Record<string, EntityDef> = {
       { name: 'quantity', type: 'number', synonyms: ['mennyiseg', 'menny', 'quantity', 'menge'] },
       { name: 'unit_price', type: 'money', synonyms: ['egysegar', 'unit price', 'einzelpreis'] },
       { name: 'amount', type: 'money', required: true, synonyms: ['netto', 'netto osszeg', 'osszeg', 'amount', 'betrag', 'netto betrag'] },
+      { name: 'document_type', type: 'enum', synonyms: ['bizonylattipus', 'bizonylat tipus', 'bizonylat fajta', 'document type', 'belegart'], enumMap: DOC_TYPES },
+      { name: 'corrects_invoice_no', type: 'id', synonyms: ['helyesbitett szamla', 'eredeti szamla', 'eredeti szamlaszam', 'hivatkozott szamla', 'sztornozott szamla', 'corrects invoice', 'original invoice', 'bezugsrechnung', 'storniert'] },
     ],
   },
   documents: {

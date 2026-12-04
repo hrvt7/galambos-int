@@ -228,10 +228,10 @@ export function splitInvoices(lines: Record<string, unknown>[], orgId: string) {
   const invoices = new Map<string, Record<string, unknown>>();
   const out: Record<string, unknown>[] = [];
   const conflicts: string[] = [];
-  const H = ['direction', 'counterparty_type', 'counterparty_id', 'invoice_no', 'issue_date', 'service_date', 'currency'] as const;
+  const H = ['direction', 'counterparty_type', 'counterparty_id', 'invoice_no', 'issue_date', 'service_date', 'currency', 'document_type', 'corrects_invoice_no'] as const;
   for (const l of lines) {
     const id = String(l.invoice_id);
-    const head = Object.fromEntries(H.map((k) => [k, l[k]]));
+    const head = Object.fromEntries(H.map((k) => [k, l[k] ?? null]));
     const prev = invoices.get(id);
     if (!prev) invoices.set(id, { id, org_id: orgId, source: 'import', extraction_confidence: '1.000', ...head, net_total: '0.00' });
     else if (H.some((k) => prev[k] !== head[k])) conflicts.push(id);
@@ -239,5 +239,7 @@ export function splitInvoices(lines: Record<string, unknown>[], orgId: string) {
     inv.net_total = ((Math.round(Number(inv.net_total) * 100) + Math.round(Number(l.amount) * 100)) / 100).toFixed(2);
     out.push({ id: `${id}#${l.line_no}`, invoice_id: id, line_no: l.line_no, order_id: l.order_id, kind: l.kind, description: l.description ?? '', quantity: l.quantity ?? '1', unit_price: l.unit_price ?? l.amount, amount: l.amount });
   }
+  // A negative invoice is a credit note even when the export has no document type column.
+  for (const inv of invoices.values()) if (!inv.document_type) inv.document_type = Number(inv.net_total) < 0 ? 'credit_note' : 'invoice';
   return { invoices: [...invoices.values()], invoice_lines: out, conflicts };
 }

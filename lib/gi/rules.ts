@@ -142,8 +142,25 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
   const linesByOrder = groupBy(T.invoice_lines.filter((l) => l.order_id), orderOf);
   const linesByInvoice = groupBy(T.invoice_lines, (l) => String(l.invoice_id));
   const dupInvoices = new Set<string>(); // filled by R7 before any billing rule runs
-  const outLines = (orderId: string) => (linesByOrder.get(orderId) ?? []).filter((l) => invById.get(String(l.invoice_id))?.direction === 'outbound' && !dupInvoices.has(String(l.invoice_id)));
-  const inLines = (orderId: string) => (linesByOrder.get(orderId) ?? []).filter((l) => invById.get(String(l.invoice_id))?.direction === 'inbound' && !dupInvoices.has(String(l.invoice_id)));
+  // Credit notes (sztornó, jóváíró): marked by the export, or simply negative. A credit note that names the invoice it
+  // corrects and cancels it in full takes that invoice out of billing together with itself; a partial one stays in,
+  // and its negative lines net against the orders they name.
+  const isCredit = (i: Row) => i.document_type === 'credit_note' || c(i.net_total) < 0;
+  const cancelled = new Set<string>();
+  const cancelledPairs: [Row, Row][] = [];
+  {
+    const byNo = groupBy(T.invoices.filter((i) => !isCredit(i)), (i) => `${i.direction}|${i.counterparty_id}|${canon(i.invoice_no)}`);
+    for (const cr of T.invoices.filter((i) => isCredit(i) && i.corrects_invoice_no)) {
+      const orig = (byNo.get(`${cr.direction}|${cr.counterparty_id}|${canon(cr.corrects_invoice_no)}`) ?? []).find((o) => !cancelled.has(String(o.id)));
+      if (orig && orig.currency === cr.currency && Math.abs(c(orig.net_total) + c(cr.net_total)) <= 100) {
+        cancelled.add(String(orig.id)); cancelled.add(String(cr.id));
+        cancelledPairs.push([orig, cr]);
+      }
+    }
+  }
+  const billable = (l: Row) => !dupInvoices.has(String(l.invoice_id)) && !cancelled.has(String(l.invoice_id));
+  const outLines = (orderId: string) => (linesByOrder.get(orderId) ?? []).filter((l) => invById.get(String(l.invoice_id))?.direction === 'outbound' && billable(l));
+  const inLines = (orderId: string) => (linesByOrder.get(orderId) ?? []).filter((l) => invById.get(String(l.invoice_id))?.direction === 'inbound' && billable(l));
   /** Converts cents between EUR and HUF at the day's rate (an invoice may come in another currency than agreed). */
   const convC = (cents: number, from: string, to: string, d: string) => (from === to ? cents : to === 'EUR' ? Math.round(cents / fxOn(d)) : Math.round(cents * fxOn(d)));
   const tolC = (t: Row, amountC: number) => Math.max(c(t.amount_tolerance_abs), Math.round((amountC * Number(t.amount_tolerance_pct)) / 100));
@@ -190,6 +207,7 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
       const seenNo = new Map<string, Row>();
       for (const inv of sorted) { try {
         const id = String(inv.id);
+        if (cancelled.has(id) || isCredit(inv)) continue; // a cancelled invoice is not an original, a credit note not a copy
         const ls = (linesByInvoice.get(id) ?? []).filter((l) => l.order_id);
         const matches = ls.map((l) => (seen.get(`${orderOf(l)}|${l.kind}`) ?? []).find((x) => x.inv.currency === inv.currency && near(c(l.amount), x.amountC)));
         const sameNo = seenNo.get(String(inv.invoice_no));
@@ -540,6 +558,13 @@ export function runRules(T: Tables, opts: RuleOptions): RuleResult {
   }
 
   out.sort((a, b) => b.priority - a.priority || a.ref_id.localeCompare(b.ref_id));
+  if (cancelledPairs.length) insights.push({
+    type: 'cancelled_invoices',
+    title: `${cancelledPairs.length} számla sztornózva, a számlaellenőrzésből kivéve`,
+    detail: `Ezeket egy teljes összegű jóváíró vagy sztornó számla semlegesíti, ezért se duplikátumként, se kiszámlázott tételként nem számítanak: ${cancelledPairs.slice(0, 5).map(([o, cr]) => `${o.invoice_no} ← ${cr.invoice_no}`).join(', ')}${cancelledPairs.length > 5 ? ', …' : ''}.`,
+    exposure_eur: 0,
+    refs: cancelledPairs.map(([o]) => String(o.id)),
+  });
   const unchecked = [...uncheckedByKey.values()].sort((a, b) => a.reason.localeCompare(b.reason) || a.ref_id.localeCompare(b.ref_id));
   return { rule_version: RULE_VERSION, anomalies: out, insights, unchecked };
 }

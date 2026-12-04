@@ -248,3 +248,4 @@ body:has(.gx) { background: #050607; }
   .gx-kpis .v { font-size: 22px; }
 }
 @media (prefers-reduced-motion: reduce) { .gx *, .gx *::before { animation: none !important; transition: none !important; } }
+.gx-map .aiv { grid-column: 1 / -1; font: 11px var(--mono); color: var(--ac); opacity: .85; }

@@ -2,7 +2,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { isAuthed } from '../../../../lib/auth';
 import { buildConsole, type RunEvent } from '../../../../lib/gi/service';
-import { aiSuggester } from '../../../../lib/gi/import/ai-suggest';
+import { aiSuggester, aiValueSuggester } from '../../../../lib/gi/import/ai-suggest';
 
 export const runtime = 'nodejs';
 export const maxDuration = 120;
@@ -29,14 +29,16 @@ export async function POST(req: Request) {
   }
 
   // AI only suggests column mappings for unknown headers, and only when a key is configured.
-  const suggest = process.env.ANTHROPIC_API_KEY && mode === 'upload' ? aiSuggester(new Anthropic()) : undefined;
+  const ai = process.env.ANTHROPIC_API_KEY && mode === 'upload' ? new Anthropic() : null;
+  const suggest = ai ? aiSuggester(ai) : undefined;
+  const suggestValues = ai ? aiValueSuggester(ai) : undefined;
   // NDJSON stream: the console lights up each stage as the server actually finishes it.
   const enc = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const send = (e: RunEvent) => controller.enqueue(enc.encode(JSON.stringify(e) + '\n'));
       try {
-        await buildConsole({ mode: mode as 'generator' | 'demo-files' | 'upload', files, suggest, onEvent: send });
+        await buildConsole({ mode: mode as 'generator' | 'demo-files' | 'upload', files, suggest, suggestValues, onEvent: send });
       } catch (err) {
         send({ t: 'error', message: err instanceof Error ? err.message : String(err) });
       } finally {

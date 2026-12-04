@@ -1,11 +1,29 @@
 // Step 1 of the import pipeline: turn a CSV or XLSX file into a header row + string cells.
 import ExcelJS from 'exceljs';
 
+/** Exports often put a title, a query date and a blank line above the real header. The header is the first row
+ *  that is (nearly) as wide as the table and made of text, not numbers or dates. */
+export function findHeaderRow(rows: string[][]): number {
+  const look = rows.slice(0, 15);
+  const width = Math.max(0, ...rows.slice(0, 60).map((r) => r.filter((c) => c.trim()).length));
+  for (let i = 0; i < look.length; i++) {
+    const cells = look[i].filter((c) => c.trim());
+    const texty = cells.filter((c) => !/^[-+]?[\d.,\s/:]+$/.test(c.trim()) && !/^\d{4}-\d{2}-\d{2}T/.test(c)).length;
+    if (cells.length >= Math.max(2, Math.ceil(width * 0.6)) && texty >= cells.length * 0.8) return i;
+  }
+  return 0;
+}
+const splitHeader = (all: string[][]) => {
+  const h = findHeaderRow(all);
+  return { headers: (all[h] ?? []).map((x) => x.trim()), rows: all.slice(h + 1), skipped: h };
+};
+
 export interface RawTable {
   headers: string[];
   rows: string[][];
   delimiter?: string;
   sheet?: string;
+  skipped?: number; // title rows skipped above the header
 }
 
 /** Sniffs the delimiter (; , tab |) from the first lines, outside quotes. */
@@ -53,8 +71,7 @@ export function parseCsv(input: string, delimiter?: string): RawTable {
   }
   row.push(cell);
   if (row.some((x) => x.trim() !== '')) out.push(row);
-  const [headers = [], ...rows] = out;
-  return { headers: headers.map((h) => h.trim()), rows, delimiter: d };
+  return { ...splitHeader(out), delimiter: d };
 }
 
 /** Reads the first non-empty worksheet. Dates come back as ISO, numbers as plain strings. */
@@ -79,8 +96,7 @@ export async function parseXlsx(buf: ArrayBuffer | Buffer): Promise<RawTable> {
     for (let c = 1; c <= ws.columnCount; c++) vals.push(cell(r.getCell(c).value));
     all.push(vals);
   });
-  const [headers = [], ...rows] = all;
-  return { headers: headers.map((h) => h.trim()), rows, sheet: ws.name };
+  return { ...splitHeader(all), sheet: ws.name };
 }
 
 export async function parseFile(name: string, data: Buffer): Promise<RawTable> {

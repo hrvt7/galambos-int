@@ -15,7 +15,10 @@
     "gi:seed": "tsx --env-file=.env.local scripts/gi/seed.ts",
     "gi:dictionary": "tsx scripts/gi/data-dictionary.ts",
     "gi:analyze": "tsx scripts/gi/analyze.ts",
-    "gi:export": "tsx scripts/gi/export-messy.ts"
+    "gi:export": "tsx scripts/gi/export-messy.ts",
+    "gi:hard": "tsx scripts/gi/hard-test.ts",
+    "gi:hostile": "tsx scripts/gi/hostile-test.ts",
+    "gi:hostile:ai": "tsx --env-file=.env.local scripts/gi/hostile-ai.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.16.0",

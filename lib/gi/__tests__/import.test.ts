@@ -111,3 +111,30 @@ describe('round trip: messy exports → import → rules', async () => {
     expect(ev.total.precision).toBe(1);
   });
 });
+
+describe('hostile formats', () => {
+  it('finds the header below title rows and a blank line', async () => {
+    const { findHeaderRow } = await import('../import/parse');
+    expect(findHeaderRow([['Számlalista – 2026'], ['Lekérdezve: 2026.12.01. 08:14'], [], ['Számlaszám', 'Kelt', 'Nettó'], ['A-1', '2026-11-03', '100']])).toBe(3);
+    expect(findHeaderRow([['Számlaszám', 'Kelt', 'Nettó'], ['A-1', '2026-11-03', '100']])).toBe(0);
+  });
+  it('lets the AI translate unknown coded values, but only onto allowed codes', async () => {
+    const t = parseCsv('Auftrag;Ort;Ereignis;Zeitpunkt\nORD-1;WH-GYR;ARR_PU;03.11.2026 08:00\nORD-1;WH-GYR;XYZ;03.11.2026 09:00\n');
+    const res = await importTable(t, {
+      entity: 'shipment_events',
+      suggestValues: async ({ values }) => Object.fromEntries(values.map((v) => [v, v === 'ARR_PU' ? 'arrival_pickup' : 'not_a_code'])),
+    });
+    expect(res.records).toHaveLength(1);
+    expect(res.records[0].kind).toBe('arrival_pickup');
+    expect(res.errors[0].message).toContain('XYZ');
+    expect(res.mapping.find((m) => m.field === 'kind')!.aiValues).toEqual({ ARR_PU: 'arrival_pickup' });
+  });
+  it('the v1 hostile exports import fully from the dictionary alone', async () => {
+    const { hardDataset } = await import('../hard');
+    const { hostileExports } = await import('../hostile');
+    const { importFiles } = await import('../service');
+    const imp = await importFiles(await hostileExports(hardDataset().tables));
+    for (const r of imp.reports) expect(r.missingRequired, r.file).toEqual([]);
+    expect(imp.reports.reduce((s, r) => s + r.stats.errors, 0)).toBe(0);
+  });
+});

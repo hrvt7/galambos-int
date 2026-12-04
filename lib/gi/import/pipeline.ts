@@ -21,6 +21,7 @@ export interface MappingEntry {
   field: string | null; // null = ignored column
   score: number; // 0..1, 1 = exact dictionary match
   source: 'saved' | 'dictionary' | 'ai' | 'manual' | 'none';
+  aiValues?: Record<string, string>; // enum values the AI translated (shown to the user for confirmation)
 }
 export interface RowError {
   row: number; // 1-based data row (header excluded)
@@ -40,12 +41,15 @@ export interface ImportResult {
   stats: { rows: number; ok: number; errors: number; duplicates: number };
 }
 export type MappingSuggester = (input: { entity: EntityDef; unmapped: ColumnProfile[] }) => Promise<Record<string, string>>;
+/** Maps unknown values of a coded column (e.g. "Arrived at pickup") onto the allowed codes. Only distinct values are sent. */
+export type ValueSuggester = (input: { entity: EntityDef; field: FieldDef; header: string; values: string[]; allowed: string[] }) => Promise<Record<string, string>>;
 
 export interface ImportOptions {
   entity: string;
   savedMapping?: Record<string, string | null>; // header → field, from column_mappings
   existingKeys?: Set<string>; // natural keys already in the database
   suggest?: MappingSuggester; // optional AI helper
+  suggestValues?: ValueSuggester; // optional AI helper for coded values
   tz?: string;
 }
 
@@ -162,6 +166,22 @@ export async function importTable(t: RawTable, opts: ImportOptions): Promise<Imp
     return { ...base, records: [], errors: [{ row: 0, message: `Hiányzó kötelező mező(k): ${missingRequired.join(', ')}. Az oszlopokat kézzel kell hozzárendelni.` }], duplicates: [], stats: { rows: t.rows.length, ok: 0, errors: t.rows.length, duplicates: 0 } };
   }
 
+  // Coded columns: values the dictionary does not know may be translated by the AI (allowed codes only).
+  const fields = def.fields.map((f) => ({ ...f, enumMap: f.enumMap ? { ...f.enumMap } : undefined }));
+  if (opts.suggestValues) {
+    for (const [col, m] of mapping.entries()) {
+      const f = fields.find((x) => x.name === m.field);
+      if (!f || f.type !== 'enum' || !f.enumMap) continue;
+      const unknown = [...new Set(t.rows.map((r) => (r[col] ?? '').trim()).filter((v) => v && !parseEnum(v, f.enumMap!).ok))];
+      if (!unknown.length || unknown.length > 60) continue;
+      const allowed = [...new Set(Object.values(f.enumMap))];
+      const got = await opts.suggestValues({ entity: def, field: f, header: m.header, values: unknown, allowed });
+      const ok = Object.fromEntries(Object.entries(got).filter(([v, code]) => unknown.includes(v) && allowed.includes(code)));
+      Object.assign(f.enumMap, ok);
+      if (Object.keys(ok).length) mapping[col] = { ...m, aiValues: ok };
+    }
+  }
+
   const records: Record<string, unknown>[] = [];
   const errors: RowError[] = [];
   const duplicates: ImportResult['duplicates'] = [];
@@ -172,7 +192,7 @@ export async function importTable(t: RawTable, opts: ImportOptions): Promise<Imp
     const rowErrors: RowError[] = [];
     mapping.forEach((m, col) => {
       if (!m.field) return;
-      const f = def.fields.find((x) => x.name === m.field)!;
+      const f = fields.find((x) => x.name === m.field)!;
       const raw = (cells[col] ?? '').trim();
       if (!raw) {
         if (f.required) rowErrors.push({ row, field: f.name, value: raw, message: `kötelező mező üres (${m.header})` });
@@ -184,7 +204,7 @@ export async function importTable(t: RawTable, opts: ImportOptions): Promise<Imp
       else rowErrors.push({ row, field: f.name, value: raw, message: `${m.header}: ${v.error}` });
     });
     // fields not present in the file at all
-    for (const f of def.fields) if (!(f.name in rec) && !rowErrors.some((e) => e.field === f.name)) rec[f.name] = f.type === 'bool' ? true : null;
+    for (const f of fields) if (!(f.name in rec) && !rowErrors.some((e) => e.field === f.name)) rec[f.name] = f.type === 'bool' ? true : null;
     if (rowErrors.length) {
       errors.push(...rowErrors);
       return;

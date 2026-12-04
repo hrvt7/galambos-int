@@ -7,7 +7,7 @@ import { ENTITIES } from './import/schema';
 import { toTables } from './import/load';
 import { runRules, type Anomaly, type Insight } from './rules';
 import { evaluate, type EvalResult } from './eval';
-import type { MappingSuggester } from './import/pipeline';
+import type { MappingSuggester, ValueSuggester } from './import/pipeline';
 
 export const TYPE_LABELS: Record<string, string> = {
   unbilled_waiting_time: 'Ki nem számlázott várakozás',
@@ -35,7 +35,7 @@ export interface FileReport {
   entity: string;
   entityLabel: string;
   stats: ImportResult['stats'];
-  mapping: { header: string; field: string | null; source: string }[];
+  mapping: { header: string; field: string | null; source: string; aiValues?: Record<string, string> }[];
   missingRequired: string[];
   errors: { row: number; message: string }[];
   ms: number;
@@ -84,18 +84,18 @@ export function detectEntity(raw: { headers: string[]; rows: string[][] }, name:
   return best;
 }
 
-export async function importFiles(files: { name: string; data: Buffer }[], suggest?: MappingSuggester, onFile?: (r: FileReport) => void) {
+export async function importFiles(files: { name: string; data: Buffer }[], suggest?: MappingSuggester, onFile?: (r: FileReport) => void, suggestValues?: ValueSuggester) {
   const reports: FileReport[] = [];
   const results: ImportResult[] = [];
   for (const f of files) {
     const t0 = performance.now();
     const raw = await parseFile(f.name, f.data);
     const entity = detectEntity(raw, f.name);
-    const res = await importTable(raw, { entity, suggest });
+    const res = await importTable(raw, { entity, suggest, suggestValues });
     results.push(res);
     reports.push({
       file: f.name, entity, entityLabel: ENTITIES[entity].label, stats: res.stats, missingRequired: res.missingRequired,
-      mapping: res.mapping.map((m) => ({ header: m.header, field: m.field, source: m.source })),
+      mapping: res.mapping.map((m) => ({ header: m.header, field: m.field, source: m.source, aiValues: m.aiValues })),
       errors: res.errors.slice(0, 12).map((e) => ({ row: e.row, message: e.message })), ms: Math.round(performance.now() - t0),
     });
     onFile?.(reports[reports.length - 1]);
@@ -112,7 +112,7 @@ export async function demoFiles() {
   });
 }
 
-export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'upload'; files?: { name: string; data: Buffer }[]; suggest?: MappingSuggester; onEvent?: (e: RunEvent) => void }): Promise<ConsolePayload> {
+export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'upload'; files?: { name: string; data: Buffer }[]; suggest?: MappingSuggester; suggestValues?: ValueSuggester; onEvent?: (e: RunEvent) => void }): Promise<ConsolePayload> {
   const emit = opts.onEvent ?? (() => {});
   const ds = generateGi(); // master data (customers, tariffs, FX, fleet costs, warehouse) comes from here in the demo
   let tables = ds.tables as Record<string, Record<string, unknown>[]>;
@@ -121,9 +121,14 @@ export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'u
   if (opts.mode !== 'generator') {
     const files = opts.mode === 'demo-files' ? await demoFiles() : opts.files ?? [];
     emit({ t: 'start', files: files.map((f) => f.name) });
-    const imp = await importFiles(files, opts.suggest, (report) => emit({ t: 'file', report }));
+    const imp = await importFiles(files, opts.suggest, (report) => emit({ t: 'file', report }), opts.suggestValues);
     reports = imp.reports;
-    tables = { ...tables, ...imp.tables };
+    const loaded = Object.fromEntries(Object.entries(imp.tables).filter(([, v]) => v.length));
+    if (opts.mode === 'upload') {
+      const MASTER = ['organizations', 'data_sources', 'fx_rates', 'customers', 'subcontractors', 'suppliers', 'locations', 'vehicles', 'tariffs'];
+      tables = Object.fromEntries(Object.entries(tables).map(([k, v]) => [k, MASTER.includes(k) ? v : []]));
+    }
+    tables = { ...tables, ...loaded };
   }
   const t1 = performance.now();
   const res = runRules(tables, { asOf: AS_OF });

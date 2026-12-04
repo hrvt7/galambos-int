@@ -331,6 +331,7 @@ export default function Console() {
                     <div key={m.header} className={m.field ? '' : 'skip'}>
                       <span>{m.header}</span><i>→</i><span className="mono">{m.field ?? 'kihagyva'}</span>
                       {m.field && <em className={`src ${m.source}`}>{{ dictionary: 'szótár', saved: 'mentett', ai: 'AI-javaslat', manual: 'kézi', none: '' }[m.source]}</em>}
+                      {m.aiValues && <small className="aiv">AI-értékek: {Object.entries(m.aiValues).slice(0, 4).map(([v, c]) => `${v} → ${c}`).join(' · ')}{Object.keys(m.aiValues).length > 4 ? ` · +${Object.keys(m.aiValues).length - 4}` : ''}</small>}
                     </div>
                   ))}
                 </div>

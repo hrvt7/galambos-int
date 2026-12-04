@@ -4,7 +4,7 @@
 // shown to the user as "AI javaslat" for confirmation; a confirmed mapping is saved and reused.
 import type Anthropic from '@anthropic-ai/sdk';
 import { DEFAULT_MODEL, type MessagesClient } from '../../ai/extract';
-import type { MappingSuggester } from './pipeline';
+import type { MappingSuggester, ValueSuggester } from './pipeline';
 
 const TOOL_NAME = 'submit_mapping';
 
@@ -34,6 +34,28 @@ export function aiSuggester(client: MessagesClient, model = DEFAULT_MODEL): Mapp
         return out;
       }
       messages.push({ role: 'assistant', content: res.content as Anthropic.ContentBlockParam[] }, { role: 'user', content: 'Kérlek, a submit_mapping eszközzel válaszolj.' });
+    }
+    return {};
+  };
+}
+
+/** Translates unknown coded values (event names, line kinds, statuses) onto the allowed codes. */
+export function aiValueSuggester(client: MessagesClient, model = DEFAULT_MODEL): ValueSuggester {
+  return async ({ entity, field, header, values, allowed }) => {
+    const tool: Anthropic.Tool = {
+      name: 'submit_values',
+      description: 'Érték → kód megfeleltetés. Csak biztos párosítást adj meg; amit nem tudsz, hagyd ki.',
+      input_schema: { type: 'object', properties: { mapping: { type: 'array', items: { type: 'object', properties: { value: { type: 'string' }, code: { type: 'string', enum: allowed } }, required: ['value', 'code'] } } }, required: ['mapping'] },
+    };
+    const messages: Anthropic.MessageParam[] = [{
+      role: 'user',
+      content: `Logisztikai export, "${entity.label}" tábla, "${header}" oszlop (${field.name}). Megengedett kódok: ${allowed.join(', ')}.\nEzeket az értékeket nem ismertük fel:\n${values.map((v) => `- ${JSON.stringify(v)}`).join('\n')}\nAdd meg a submit_values eszközzel, melyik érték melyik kód. Szöveges válasz nélkül.`,
+    }];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await client.messages.create({ model, max_tokens: 1500, tools: [tool], tool_choice: { type: 'auto' }, messages });
+      const use = res.content.find((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use' && b.name === 'submit_values');
+      if (use) return Object.fromEntries(((use.input as { mapping?: { value: string; code: string }[] }).mapping ?? []).map((x) => [x.value, x.code]));
+      messages.push({ role: 'assistant', content: res.content as Anthropic.ContentBlockParam[] }, { role: 'user', content: 'Kérlek, a submit_values eszközzel válaszolj.' });
     }
     return {};
   };

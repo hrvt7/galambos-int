@@ -18,7 +18,9 @@
     "gi:export": "tsx scripts/gi/export-messy.ts",
     "gi:hard": "tsx scripts/gi/hard-test.ts",
     "gi:hostile": "tsx scripts/gi/hostile-test.ts",
-    "gi:hostile:ai": "tsx --env-file=.env.local scripts/gi/hostile-ai.ts"
+    "gi:hostile:ai": "tsx --env-file=.env.local scripts/gi/hostile-ai.ts",
+    "gi:packs": "tsx scripts/gi/test-files.ts",
+    "gi:ask": "tsx --env-file=.env.local scripts/gi/ask-live.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.16.0",

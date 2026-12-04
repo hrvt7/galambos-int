@@ -22,7 +22,10 @@ export interface HardDataset {
   cases: HardCase[];
 }
 
-export function hardDataset(seed = 'hard-test-1'): HardDataset {
+/** `masterChanges: false` leaves contract terms (tariffs) untouched – for packs uploaded as plain exports, where the
+ *  contracts come from the system's master data and not from the files. */
+export function hardDataset(seed = 'hard-test-1', opts: { masterChanges?: boolean } = {}): HardDataset {
+  const { masterChanges = true } = opts;
   const base = generateGi();
   const T: Record<string, Row[]> = JSON.parse(JSON.stringify(base.tables));
   const r = seedrandom(seed);
@@ -243,7 +246,7 @@ export function hardDataset(seed = 'hard-test-1'): HardDataset {
     }
   }
   // 17. TRAP: a long wait the contract already covers (free window raised to 240 min for this customer)
-  {
+  if (masterChanges) {
     const o = take(1, (x) => sameDayAfterShift(String(x.id), 150) && T.transport_orders.filter((y) => y.customer_id === x.customer_id).length === 1)[0];
     if (o) {
       const id = String(o.id);

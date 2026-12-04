@@ -46,6 +46,13 @@ const PARTY: Record<string, string> = {
 };
 const DOC_KINDS: Record<string, string> = { cmr: 'CMR', pod: 'POD', 'atveteli igazolas': 'POD', lieferschein: 'POD', ablieferbeleg: 'POD', fuvarlevel: 'CMR', frachtbrief: 'CMR' };
 
+const COST_CATS: Record<string, string> = { fuel: 'fuel', uzemanyag: 'fuel', tankolas: 'fuel', diesel: 'fuel', kraftstoff: 'fuel', toll: 'toll', utdij: 'toll', maut: 'toll', driver: 'driver', sofor: 'driver', soforkoltseg: 'driver', berkoltseg: 'driver', fahrer: 'driver', maintenance: 'maintenance', szerviz: 'maintenance', javitas: 'maintenance', werkstatt: 'maintenance' };
+const WM_KINDS: Record<string, string> = {
+  inbound: 'inbound', bevet: 'inbound', beerkezes: 'inbound', wareneingang: 'inbound', outbound: 'outbound', kiadas: 'outbound', kiszallitas: 'outbound', warenausgang: 'outbound',
+  relocation: 'relocation', atrakas: 'relocation', umlagerung: 'relocation', packaging_out: 'packaging_out', 'gongyoleg ki': 'packaging_out', 'gongyoleg kiadas': 'packaging_out', 'leergut aus': 'packaging_out',
+  packaging_return: 'packaging_return', 'gongyoleg vissza': 'packaging_return', 'gongyoleg visszavet': 'packaging_return', 'leergut ein': 'packaging_return',
+};
+
 export const ENTITIES: Record<string, EntityDef> = {
   transport_orders: {
     entity: 'transport_orders', label: 'Megbízások',
@@ -110,6 +117,36 @@ export const ENTITIES: Record<string, EntityDef> = {
       { name: 'received_at', type: 'date', required: true, synonyms: ['beerkezett', 'beerkezes', 'iktatva', 'received', 'eingang'] },
       { name: 'signed', type: 'bool', synonyms: ['alairt', 'alairva', 'signed', 'unterschrieben'] },
       { name: 'remarks', type: 'text', synonyms: ['megjegyzes', 'remarks', 'bemerkung'] },
+    ],
+  },
+  cost_items: {
+    entity: 'cost_items', label: 'Költségek (üzemanyag, útdíj, sofőr, szerviz)',
+    key: (r) => String(r.id ?? `${r.vehicle_id}|${r.day}|${r.category}|${r.amount}|${r.order_id}`),
+    fields: [
+      { name: 'id', type: 'id', synonyms: ['tetel id', 'koltseg id', 'id'] },
+      { name: 'order_id', type: 'id', synonyms: ['fuvarszam', 'megbizas', 'fuvar', 'order', 'auftrag'] },
+      { name: 'vehicle_id', type: 'id', synonyms: ['jarmu', 'rendszam', 'vehicle', 'fahrzeug'] },
+      { name: 'day', type: 'date', required: true, synonyms: ['datum', 'nap', 'tankolas datuma', 'date', 'datum der buchung'] },
+      { name: 'category', type: 'enum', required: true, synonyms: ['kategoria', 'koltsegnem', 'tipus', 'category', 'kostenart'], enumMap: COST_CATS },
+      { name: 'amount', type: 'money', required: true, synonyms: ['osszeg', 'netto', 'netto osszeg', 'amount', 'betrag'] },
+      { name: 'currency', type: 'currency', required: true, synonyms: ['deviza', 'penznem', 'currency', 'wahrung'] },
+      { name: 'liters', type: 'number', synonyms: ['liter', 'mennyiseg liter', 'liters', 'menge liter'] },
+    ],
+  },
+  warehouse_movements: {
+    entity: 'warehouse_movements', label: 'Raktár- és göngyölegmozgások',
+    key: (r) => String(r.id),
+    fields: [
+      { name: 'id', type: 'id', required: true, synonyms: ['mozgas id', 'mozgasazonosito', 'bizonylat', 'id', 'movement id'] },
+      { name: 'location_id', type: 'id', required: true, synonyms: ['raktar', 'telephely', 'warehouse', 'lager'] },
+      { name: 'customer_id', type: 'id', synonyms: ['ugyfel', 'ugyfel kod', 'vevo', 'customer', 'kunde'] },
+      { name: 'ts', type: 'timestamp', required: true, synonyms: ['idopont', 'ido', 'datum ido', 'timestamp', 'zeitpunkt'] },
+      { name: 'kind', type: 'enum', required: true, synonyms: ['mozgas tipusa', 'mozgasnem', 'tipus', 'kind', 'bewegungsart'], enumMap: WM_KINDS },
+      { name: 'item', type: 'text', required: true, synonyms: ['cikk', 'termek', 'megnevezes', 'item', 'artikel'] },
+      { name: 'qty', type: 'integer', required: true, synonyms: ['mennyiseg', 'db', 'darab', 'qty', 'menge'] },
+      { name: 'pallets', type: 'integer', synonyms: ['raklap', 'raklapszam', 'pallets', 'paletten'] },
+      { name: 'ref_movement_id', type: 'id', synonyms: ['kapcsolodo mozgas', 'eredeti mozgas', 'hivatkozas', 'ref', 'bezug'] },
+      { name: 'expected_return', type: 'date', synonyms: ['visszahozatal hatarideje', 'vissza hatarido', 'expected return', 'ruckgabe bis'] },
     ],
   },
 };

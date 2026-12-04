@@ -27,6 +27,8 @@ export interface MessyExports {
   'telematika.csv': string; // telematics portal, comma delimited, German headers, local time
   'dokumentumok.csv': string; // document archive, tab delimited
   'szamlak.xlsx': Buffer; // invoicing system, Excel
+  'koltsegek.csv': string; // fleet cost export (fuel card, tolls, driver, garage)
+  'raktar.csv': string; // warehouse management system
   injected: { duplicateRows: number; brokenRows: number };
 }
 
@@ -79,7 +81,17 @@ export async function messyExports(ds: GiDataset, seed = 'messy'): Promise<Messy
   for (const row of dirty(irows, 5)) ws.addRow(row);
   const xlsx = Buffer.from(await wb.xlsx.writeBuffer());
 
+  const CAT_HU: Record<string, string> = { fuel: 'Üzemanyag', toll: 'Útdíj', driver: 'Sofőrköltség', maintenance: 'Szerviz' };
+  const ch = ['Tétel ID', 'Dátum', 'Rendszám', 'Fuvarszám', 'Költségnem', 'Liter', 'Nettó összeg', 'Deviza'];
+  const plate = new Map(T.vehicles.map((v) => [String(v.id), String(v.id)]));
+  const crows = T.cost_items.map((x) => [String(x.id), dotDate(x.day), plate.get(String(x.vehicle_id)) ?? '', String(x.order_id ?? ''), CAT_HU[String(x.category)], x.liters == null ? '' : huNum(x.liters, 1), huNum(x.amount), String(x.currency)]);
+  const WM_HU: Record<string, string> = { inbound: 'Bevét', outbound: 'Kiadás', relocation: 'Átrakás', packaging_out: 'Göngyöleg ki', packaging_return: 'Göngyöleg vissza' };
+  const wh = ['Mozgás ID', 'Raktár', 'Ügyfél', 'Időpont', 'Mozgásnem', 'Cikk', 'Mennyiség', 'Raklap', 'Kapcsolódó mozgás', 'Vissza határidő'];
+  const wrows = T.warehouse_movements.map((w) => [String(w.id), String(w.location_id), String(w.customer_id ?? ''), localTs(w.ts), WM_HU[String(w.kind)], String(w.item), String(w.qty), String(w.pallets ?? 0), String(w.ref_movement_id ?? ''), dotDate(w.expected_return)]);
+
   return {
+    'koltsegek.csv': '\uFEFF' + toCsv(ch, dirty(crows, 1), ';'),
+    'raktar.csv': '\uFEFF' + toCsv(wh, wrows, ';'),
     'megbizasok.csv': '﻿' + toCsv(oh, dirty(orows, 1), ';'),
     'telematika.csv': toCsv(eh, dirty(erows, 3), ','),
     'dokumentumok.csv': toCsv(dh, dirty(drows, 5), '\t'),

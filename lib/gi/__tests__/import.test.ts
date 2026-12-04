@@ -70,7 +70,7 @@ describe('parsing and mapping', () => {
 describe('round trip: messy exports → import → rules', async () => {
   const ds = generateGi();
   const files = await messyExports(ds);
-  const jobs: [string, string][] = [['megbizasok.csv', 'transport_orders'], ['telematika.csv', 'shipment_events'], ['dokumentumok.csv', 'documents'], ['szamlak.xlsx', 'invoice_lines']];
+  const jobs: [string, string][] = [['megbizasok.csv', 'transport_orders'], ['telematika.csv', 'shipment_events'], ['dokumentumok.csv', 'documents'], ['szamlak.xlsx', 'invoice_lines'], ['koltsegek.csv', 'cost_items'], ['raktar.csv', 'warehouse_movements']];
   const results = await Promise.all(jobs.map(async ([name, entity]) => {
     const data = files[name as keyof typeof files];
     return importTable(await parseFile(name, typeof data === 'string' ? Buffer.from(data, 'utf8') : (data as Buffer)), { entity });

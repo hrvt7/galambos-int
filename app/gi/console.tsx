@@ -22,8 +22,8 @@ const TABLE_LABEL: Record<string, string> = {
   tariffs: 'Tarifa', warehouse_movements: 'Raktármozgás', cost_items: 'Költségtétel', locations: 'Telephely',
 };
 const HIDE = new Set(['org_id', 'import_id', 'source', 'extraction_confidence', 'confidence', 'lat', 'lon']);
-const SRC_DEFAULT = ['Megbízások', 'Telematika', 'CMR / POD', 'Számlák'];
-const SRC_LABEL: Record<string, string> = { transport_orders: 'Megbízások', shipment_events: 'Telematika', documents: 'CMR / POD', invoice_lines: 'Számlák' };
+const SRC_DEFAULT = ['Megbízások', 'Telematika', 'CMR / POD', 'Számlák', 'Költségek', 'Raktár'];
+const SRC_LABEL: Record<string, string> = { transport_orders: 'Megbízások', shipment_events: 'Telematika', documents: 'CMR / POD', invoice_lines: 'Számlák', cost_items: 'Költségek', warehouse_movements: 'Raktár' };
 const clock = () => new Date().toLocaleTimeString('hu-HU', { hour12: false });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -58,7 +58,7 @@ export default function Console() {
 
   async function run(mode: 'demo-files' | 'upload') {
     setPhase('running'); setErr(null); setSel(null); setData(null); setLive(emptyLive()); setLog([]); setStatus({});
-    say(mode === 'demo-files' ? 'Agent indul · 4 demó export: fuvarszervező, telematika, archívum, számlázó' : 'Agent indul · feltöltött exportok');
+    say(mode === 'demo-files' ? 'Agent indul · 6 demó export: fuvarszervező, telematika, archívum, számlázó, költségek, raktár' : 'Agent indul · feltöltött exportok');
     const fd = new FormData();
     fd.set('mode', mode);
     if (mode === 'upload') for (const f of Array.from(fileRef.current?.files ?? [])) fd.append('files', f);
@@ -216,7 +216,7 @@ export default function Console() {
               <div>
                 <p className="eyebrow">Fuvar · számla · telematika · raktár</p>
                 <h2>Hol folyik el a pénz a rendszereid között?</h2>
-                <p className="lede">A megbízás a fuvarszervezőben van, a várakozás a telematikában, a számla a számlázóban, a CMR az archívumban. Az agent összeveti őket, és tételesen, euróban, bizonyítékkal megmutatja, ami elveszik.</p>
+                <p className="lede">A megbízás a fuvarszervezőben van, a várakozás a telematikában, a számla a számlázóban, a CMR az archívumban, a göngyöleg a raktárban. Az agent összeveti őket, és tételesen, euróban, bizonyítékkal megmutatja, ami elveszik.</p>
               </div>
               <div className="gx-actions">
                 <button className="gx-btn primary" disabled={phase === 'running'} onClick={() => run('demo-files')}><IconPlay /> Demó exportok elemzése</button>

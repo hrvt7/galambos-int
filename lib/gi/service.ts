@@ -106,7 +106,7 @@ export async function importFiles(files: { name: string; data: Buffer }[], sugge
 
 export async function demoFiles() {
   const f = await messyExports(generateGi());
-  return (['megbizasok.csv', 'telematika.csv', 'dokumentumok.csv', 'szamlak.xlsx'] as const).map((name) => {
+  return (['megbizasok.csv', 'telematika.csv', 'dokumentumok.csv', 'szamlak.xlsx', 'koltsegek.csv', 'raktar.csv'] as const).map((name) => {
     const d = f[name];
     return { name, data: typeof d === 'string' ? Buffer.from(d, 'utf8') : d };
   });
@@ -158,9 +158,9 @@ export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'u
 
   emit({ t: 'rules', byType, ms: Math.round(t2 - t1) });
 
-  const SRC: Record<string, string> = { transport_orders: 'Megbízások', shipment_events: 'Telematika', documents: 'CMR / POD', invoice_lines: 'Számlák' };
+  const SRC: Record<string, string> = { transport_orders: 'Megbízások', shipment_events: 'Telematika', documents: 'CMR / POD', invoice_lines: 'Számlák', cost_items: 'Költségek', warehouse_movements: 'Raktár' };
   const sources = opts.mode === 'generator'
-    ? [['transport_orders', 'Megbízások'], ['shipment_events', 'Telematika'], ['documents', 'CMR / POD'], ['invoice_lines', 'Számlák']].map(([k, l]) => ({ key: k, label: l, rows: tables[k]?.length ?? 0 }))
+    ? [['transport_orders', 'Megbízások'], ['shipment_events', 'Telematika'], ['documents', 'CMR / POD'], ['invoice_lines', 'Számlák'], ['cost_items', 'Költségek'], ['warehouse_movements', 'Raktár']].map(([k, l]) => ({ key: k, label: l, rows: tables[k]?.length ?? 0 }))
     : reports.map((f) => ({ key: f.entity, label: SRC[f.entity] ?? f.entityLabel, rows: f.stats.rows }));
   const sum = (f: (x: FileReport) => number) => reports.reduce((a, x) => a + f(x), 0);
   const flow: FlowSummary = {

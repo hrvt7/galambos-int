@@ -57,7 +57,11 @@ export async function hostileExports(T: Record<string, Row[]>, variant: 'v1' | '
     ws.addRow([String(i.id), i.direction === 'outbound' ? 'Kimenő' : 'Bejövő', { customer: 'Vevő', subcontractor: 'Alvállalkozó', supplier: 'Szállító' }[String(i.counterparty_type)], String(i.counterparty_id), String(i.invoice_no),
       new Date(`${i.issue_date}T00:00:00Z`), new Date(`${i.service_date}T00:00:00Z`), String(i.currency), Number(l.line_no), String(l.order_id ?? ''), KIND_HU[String(l.kind)], String(l.description), Number(l.quantity), Number(l.unit_price), Number(l.amount)]);
   }
+  const cost = ['Dátum;Jármű;Fuvar;Kategória;Liter;Összeg;Deviza', ...T.cost_items.map((x) => [spaced(x.day), String(x.vehicle_id ?? ''), String(x.order_id ?? ''), { fuel: 'tankolás', toll: 'útdíj', driver: 'bérköltség', maintenance: 'javítás' }[String(x.category)], x.liters == null ? '' : String(x.liters).replace('.', ','), deNum(x.amount), String(x.currency)].join(';'))].join('\r\n');
+  const wm = ['Bizonylat,Raktár,Vevő,Dátum idő,Mozgásnem,Megnevezés,Darab,Hivatkozás,Vissza határidő', ...T.warehouse_movements.map((w) => [String(w.id), String(w.location_id), String(w.customer_id ?? ''), new Date(String(w.ts)).toISOString().replace('.000Z', 'Z'), { inbound: 'beérkezés', outbound: 'kiszállítás', relocation: 'átrakás', packaging_out: 'göngyöleg kiadás', packaging_return: 'göngyöleg visszavét' }[String(w.kind)], String(w.item), String(w.qty), String(w.ref_movement_id ?? ''), spaced(w.expected_return)].map((x) => q(x ?? '', ',')).join(','))].join('\r\n');
   return [
+    { name: 'koltseg_export.csv', data: win1250(cost) },
+    { name: 'wms_mozgasok.csv', data: Buffer.from(wm, 'utf8') },
     { name: v2 ? 'zakazky_export.csv' : 'TMS_export_2026H2.csv', data: win1250(csv(oh, orows, ';')) },
     { name: v2 ? 'telematika_kody.csv' : 'fleet_events_utc.csv', data: Buffer.from(csv(eh, erows, ','), 'utf8') },
     { name: 'archivum.csv', data: Buffer.from(csv(dh, drows, ','), 'utf8') },

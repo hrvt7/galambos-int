@@ -22,7 +22,8 @@ function layout(nodes: FlowNode[], vertical: boolean) {
   const cols = [0, 1, 2, 3, 4].map((c) => nodes.filter((n) => n.col === c));
   const pos = new Map<string, Box>();
   if (!vertical) {
-    const W = 1180, H = 460, nw = [176, 196, 196, 196, 166], gx = [0, 260, 500, 740, 1010];
+    const most = Math.max(...cols.map((l) => l.length));
+    const W = 1180, H = Math.max(460, most * 74 + (most - 1) * 16), nw = [176, 196, 196, 196, 166], gx = [0, 260, 500, 740, 1010];
     cols.forEach((list, c) => {
       const nh = c === 1 || c === 2 ? 96 : 74;
       const gap = list.length > 1 ? Math.min(26, (H - list.length * nh) / (list.length - 1)) : 0;

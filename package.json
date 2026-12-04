@@ -13,7 +13,9 @@
     "build": "next build",
     "start": "next start",
     "gi:seed": "tsx --env-file=.env.local scripts/gi/seed.ts",
-    "gi:dictionary": "tsx scripts/gi/data-dictionary.ts"
+    "gi:dictionary": "tsx scripts/gi/data-dictionary.ts",
+    "gi:analyze": "tsx scripts/gi/analyze.ts",
+    "gi:export": "tsx scripts/gi/export-messy.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.16.0",

@@ -16,12 +16,14 @@ npm test                     # Vitest
 npx tsx scripts/gi/hard-test.ts   # nehéz teszt: trükkös hibák és csapdák
 ```
 
+A CI (`.github/workflows/ci.yml`) minden pushnál lefuttatja a típusellenőrzést, a teszteket, a nehéz tesztet és a buildet.
+
 ## Hogyan működik
 
 | Réteg | Hol | Mit csinál |
 | --- | --- | --- |
-| Import | `lib/gi/import/` | CSV/XLSX beolvasás, fejlécsor-keresés, szótáras oszloplekepezés, ismeretlen oszlopnál AI-javaslat (sémára validálva), normalizálás, validálás, duplikátumszűrés |
-| Szabálymotor | `lib/gi/rules.ts` | R1–R12, egész centes számítás, minden eltéréshez bizonyíték. Amit nem tud ellenőrizni (hiányzó tarifa vagy árfolyam), azt külön jelenti |
+| Import | `lib/gi/import/` | CSV/XLSX beolvasás (minden táblázatot tartalmazó munkalap), fejlécsor-keresés, szótáras oszlophozzárendelés, ismeretlen oszlopnál AI-javaslat. Feltöltéskor a javaslatot a felhasználó hagyja jóvá, csak utána töltődik be (`/api/gi/propose`, majd `/api/gi/run`). Normalizálás, validálás, duplikátumszűrés |
+| Szabálymotor | `lib/gi/rules.ts` | R1–R12, egész centes számítás, minden eltéréshez bizonyíték. Amit nem tud ellenőrizni (hiányzó tarifa vagy árfolyam), azt külön jelenti. A teljes összegű sztornóval semlegesített számla kimarad, a részleges jóváírás nettózódik |
 | Asszisztens | `lib/gi/assistant/` | Claude tool use, csak olvasó eszközökkel. Minden számot kód ad; a válasz csak akkor megy ki, ha minden szám és hivatkozás eszközkimenetből származik |
 | Dokumentumok | `lib/gi/docs/` | Kitalált szerződések a törzsadatból, kulcsszavas keresés, válasz pontra és oldalszámra hivatkozva |
 | Nyomkövetés | `lib/gi/observability/` | Opcionális Langfuse (kulcsok nélkül kikapcsolva) |

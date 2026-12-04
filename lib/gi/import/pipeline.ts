@@ -50,6 +50,7 @@ export interface ImportOptions {
   existingKeys?: Set<string>; // natural keys already in the database
   suggest?: MappingSuggester; // optional AI helper
   suggestValues?: ValueSuggester; // optional AI helper for coded values
+  savedValues?: Record<string, Record<string, string>>; // field → confirmed value translations (source value → code)
   tz?: string;
 }
 
@@ -167,7 +168,7 @@ export async function importTable(t: RawTable, opts: ImportOptions): Promise<Imp
   }
 
   // Coded columns: values the dictionary does not know may be translated by the AI (allowed codes only).
-  const fields = def.fields.map((f) => ({ ...f, enumMap: f.enumMap ? { ...f.enumMap } : undefined }));
+  const fields = def.fields.map((f) => ({ ...f, enumMap: f.enumMap ? { ...f.enumMap, ...(opts.savedValues?.[f.name] ?? {}) } : undefined }));
   if (opts.suggestValues) {
     for (const [col, m] of mapping.entries()) {
       const f = fields.find((x) => x.name === m.field);

@@ -2,6 +2,7 @@
 import { AS_OF, ORG_ID, PERIOD, generateGi } from './generator';
 import { messyExports } from './messy';
 import { parseFileTables } from './import/parse';
+import { fieldLabel } from './import/labels';
 import { autoMap, importTable, profileColumns, type ImportResult } from './import/pipeline';
 import { ENTITIES } from './import/schema';
 import { toTables } from './import/load';
@@ -95,20 +96,91 @@ export function detectEntity(raw: { headers: string[]; rows: string[][] }, name:
   return best;
 }
 
-export async function importFiles(files: { name: string; data: Buffer }[], suggest?: MappingSuggester, onFile?: (r: FileReport) => void, suggestValues?: ValueSuggester) {
+/** A column-mapping decision the user confirmed on the review screen, for one source (file or file › sheet). */
+export interface ConfirmedSource {
+  entity: string;
+  mapping: Record<string, string | null>; // every header → field, or null to skip the column
+  values?: Record<string, Record<string, string>>; // field → source value → code
+}
+
+/** What the review screen shows for one source: the proposed mapping, where each proposal came from, samples. */
+export interface SourceProposal {
+  source: string;
+  entity: string;
+  entityLabel: string;
+  rows: number;
+  columns: { header: string; field: string | null; from: 'dictionary' | 'ai' | 'saved' | 'none'; samples: string[] }[];
+  aiValues: { field: string; header: string; values: Record<string, string> }[];
+  fields: { name: string; label: string; required: boolean }[];
+  missingRequired: string[];
+  entities: { entity: string; label: string }[];
+}
+
+const sourceName = (file: string, raw: { sheet?: string }, many: boolean) => (many && raw.sheet ? `${file} › ${raw.sheet}` : file);
+
+/** Step 1 of an upload: read the files and propose a mapping (dictionary first, AI for the rest). Nothing is
+ *  imported here; the user confirms or corrects every proposal before step 2 runs. */
+export async function proposeMappings(files: { name: string; data: Buffer }[], suggest?: MappingSuggester, suggestValues?: ValueSuggester, entityOverride: Record<string, string> = {}): Promise<SourceProposal[]> {
+  const out: SourceProposal[] = [];
+  for (const f of files) {
+    const tables = await parseFileTables(f.name, f.data);
+    for (const raw of tables) {
+      const source = sourceName(f.name, raw, tables.length > 1);
+      const entity = entityOverride[source] && ENTITIES[entityOverride[source]] ? entityOverride[source] : detectEntity(raw, source);
+      const res = await importTable({ ...raw, rows: raw.rows.slice(0, 2000) }, { entity, suggest, suggestValues });
+      const def = ENTITIES[entity];
+      out.push({
+        source, entity, entityLabel: def.label, rows: raw.rows.length,
+        columns: res.mapping.map((m, i) => ({
+          header: m.header, field: m.field,
+          from: m.source === 'ai' ? 'ai' : m.source === 'saved' ? 'saved' : m.field ? 'dictionary' : 'none',
+          samples: [...new Set(raw.rows.map((r) => (r[i] ?? '').trim()).filter(Boolean))].slice(0, 3),
+        })),
+        aiValues: res.mapping.filter((m) => m.aiValues && m.field).map((m) => ({ field: m.field!, header: m.header, values: m.aiValues! })),
+        fields: def.fields.map((x) => ({ name: x.name, label: fieldLabel(x.name), required: !!x.required })),
+        missingRequired: res.missingRequired,
+        entities: Object.values(ENTITIES).map((e) => ({ entity: e.entity, label: e.label })),
+      });
+    }
+  }
+  return out;
+}
+
+/** Problems that block a confirmed mapping: unknown entity or field, a field used twice, a required field missing. */
+export function checkConfirmed(c: ConfirmedSource): string[] {
+  const def = ENTITIES[c.entity];
+  if (!def) return [`ismeretlen adattípus: ${c.entity}`];
+  const out: string[] = [];
+  const used = Object.values(c.mapping).filter((x): x is string => !!x);
+  for (const f of used) if (!def.fields.some((x) => x.name === f)) out.push(`ismeretlen mező: ${f}`);
+  for (const f of new Set(used)) if (used.filter((x) => x === f).length > 1) out.push(`${fieldLabel(f)}: több oszlophoz is hozzárendelve`);
+  for (const f of def.fields) if (f.required && !used.includes(f.name)) out.push(`${fieldLabel(f.name)}: kötelező, nincs oszlop hozzárendelve`);
+  return out;
+}
+
+export async function importFiles(files: { name: string; data: Buffer }[], suggest?: MappingSuggester, onFile?: (r: FileReport) => void, suggestValues?: ValueSuggester, confirmed?: Record<string, ConfirmedSource>) {
   const reports: FileReport[] = [];
   const results: ImportResult[] = [];
   for (const f of files) {
     const tables = await parseFileTables(f.name, f.data);
     // a workbook can hold several exports, one per sheet: each sheet is imported on its own
-    for (const raw of tables) await importOne(raw, tables.length > 1 && raw.sheet ? `${f.name} › ${raw.sheet}` : f.name);
+    for (const raw of tables) await importOne(raw, sourceName(f.name, raw, tables.length > 1));
   }
   return { reports, tables: toTables(results, ORG_ID) };
 
   async function importOne(raw: Awaited<ReturnType<typeof parseFileTables>>[number], name: string) {
     const t0 = performance.now();
-    const entity = detectEntity(raw, name);
-    const res = await importTable(raw, { entity, suggest, suggestValues });
+    const conf = confirmed?.[name];
+    if (confirmed && !conf) throw new Error(`${name}: nincs jóváhagyott oszlophozzárendelés.`);
+    if (conf) {
+      const problems = checkConfirmed(conf);
+      if (problems.length) throw new Error(`${name}: ${problems.join('; ')}`);
+    }
+    const entity = conf?.entity ?? detectEntity(raw, name);
+    // a confirmed mapping is applied exactly: every header is decided, no AI runs
+    const res = conf
+      ? await importTable(raw, { entity, savedMapping: Object.fromEntries(raw.headers.map((h) => [h, conf.mapping[h] ?? null])), savedValues: conf.values })
+      : await importTable(raw, { entity, suggest, suggestValues });
     results.push(res);
     reports.push({
       file: name, entity, entityLabel: ENTITIES[entity].label, stats: res.stats, missingRequired: res.missingRequired,
@@ -128,7 +200,7 @@ export async function demoFiles() {
   });
 }
 
-export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'upload'; files?: { name: string; data: Buffer }[]; suggest?: MappingSuggester; suggestValues?: ValueSuggester; onEvent?: (e: RunEvent) => void }): Promise<ConsolePayload> {
+export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'upload'; files?: { name: string; data: Buffer }[]; suggest?: MappingSuggester; suggestValues?: ValueSuggester; confirmed?: Record<string, ConfirmedSource>; onEvent?: (e: RunEvent) => void }): Promise<ConsolePayload> {
   const emit = opts.onEvent ?? (() => {});
   const ds = generateGi(); // master data (customers, tariffs, FX, fleet costs, warehouse) comes from here in the demo
   let tables = ds.tables as Record<string, Record<string, unknown>[]>;
@@ -137,7 +209,7 @@ export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'u
   if (opts.mode !== 'generator') {
     const files = opts.mode === 'demo-files' ? await demoFiles() : opts.files ?? [];
     emit({ t: 'start', files: files.map((f) => f.name) });
-    const imp = await importFiles(files, opts.suggest, (report) => emit({ t: 'file', report }), opts.suggestValues);
+    const imp = await importFiles(files, opts.suggest, (report) => emit({ t: 'file', report }), opts.suggestValues, opts.confirmed);
     reports = imp.reports;
     const loaded = Object.fromEntries(Object.entries(imp.tables).filter(([, v]) => v.length));
     if (opts.mode === 'upload') {

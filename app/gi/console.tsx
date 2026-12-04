@@ -1,12 +1,13 @@
 'use client';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ConsolePayload, FileReport, RunEvent } from '../../lib/gi/service';
+import type { ConfirmedSource, ConsolePayload, FileReport, RunEvent, SourceProposal } from '../../lib/gi/service';
+import MappingReview from './review';
 import { FlowGraph, type FlowEdge, type FlowNode, type NodeState } from './flow';
 import AskPanel from './ask';
 
 type A = ConsolePayload['anomalies'][number];
 type Tab = 'overview' | 'anomalies' | 'import' | 'eval';
-type Phase = 'idle' | 'running' | 'done';
+type Phase = 'idle' | 'proposing' | 'review' | 'running' | 'done';
 
 const eur = (n: number) => `${Math.round(n).toLocaleString('hu-HU')} €`;
 const num = (n: number) => n.toLocaleString('hu-HU');
@@ -49,6 +50,8 @@ export default function Console() {
   const [q, setQ] = useState('');
   const [status, setStatus] = useState<Record<string, 'task' | 'dismissed'>>({});
   const fileRef = useRef<HTMLInputElement>(null);
+  const [picked, setPicked] = useState<File[]>([]);
+  const [review, setReview] = useState<{ sources: SourceProposal[]; ai: boolean; entities: Record<string, string> } | null>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const keyOf = (a: A) => `${a.type}|${a.ref_id}`;
   const say = (m: string, k?: 'ok' | 'warn' | 'err') => setLog((l) => [...l, { t: clock(), m, k }]);
@@ -56,16 +59,40 @@ export default function Console() {
   useEffect(() => { logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: 'smooth' }); }, [log]);
   useEffect(() => { window.scrollTo({ top: 0 }); }, [tab, phase]);
 
-  async function run(mode: 'demo-files' | 'upload') {
-    if (mode === 'upload') {
-      const total = Array.from(fileRef.current?.files ?? []).reduce((s, f) => s + f.size, 0);
-      if (total > 4 * 1024 * 1024) { setErr(`A kiválasztott fájlok együtt ${(total / 1024 / 1024).toFixed(1).replace('.', ',')} MB; legfeljebb 4 MB tölthető fel egyszerre.`); return; }
+  /** Upload step 1: send the files for a mapping proposal; nothing is imported yet. */
+  async function propose(files: File[], entities: Record<string, string> = {}) {
+    const total = files.reduce((s, f) => s + f.size, 0);
+    if (total > 4 * 1024 * 1024) { setErr(`A kiválasztott fájlok együtt ${(total / 1024 / 1024).toFixed(1).replace('.', ',')} MB; legfeljebb 4 MB tölthető fel egyszerre.`); return; }
+    setPicked(files); setErr(null); setPhase('proposing');
+    if (!Object.keys(entities).length) { setLog([]); say(`${files.length} fájl beolvasása · oszlopok felismerése (szótár, majd AI a többire)`); }
+    const fd = new FormData();
+    for (const f of files) fd.append('files', f);
+    fd.set('entities', JSON.stringify(entities));
+    try {
+      const res = await fetch('/api/gi/propose', { method: 'POST', body: fd });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(j.error ?? res.statusText);
+      setReview({ sources: j.sources, ai: j.ai, entities });
+      const aiCols = (j.sources as SourceProposal[]).reduce((n, s) => n + s.columns.filter((c) => c.from === 'ai').length, 0);
+      say(`${j.sources.length} forrás · ${aiCols} AI-javaslat jóváhagyásra vár`, aiCols ? 'warn' : 'ok');
+      setPhase('review');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e)); setPhase('idle');
+    } finally {
+      if (fileRef.current) fileRef.current.value = '';
     }
-    setPhase('running'); setErr(null); setSel(null); setData(null); setLive(emptyLive()); setLog([]); setStatus({});
-    say(mode === 'demo-files' ? 'Agent indul · 6 demó export: fuvarszervező, telematika, archívum, számlázó, költségek, raktár' : 'Agent indul · feltöltött exportok');
+  }
+
+  async function run(mode: 'demo-files' | 'upload', confirmed?: Record<string, ConfirmedSource>) {
+    setPhase('running'); setErr(null); setSel(null); setData(null); setLive(emptyLive()); setStatus({}); setReview(null);
+    if (mode === 'demo-files') setLog([]);
+    say(mode === 'demo-files' ? 'Agent indul · 6 demó export: fuvarszervező, telematika, archívum, számlázó, költségek, raktár' : 'Hozzárendelés jóváhagyva · agent indul a feltöltött exportokkal');
     const fd = new FormData();
     fd.set('mode', mode);
-    if (mode === 'upload') for (const f of Array.from(fileRef.current?.files ?? [])) fd.append('files', f);
+    if (mode === 'upload') {
+      for (const f of picked) fd.append('files', f);
+      fd.set('confirmed', JSON.stringify(confirmed ?? {}));
+    }
     const queue: RunEvent[] = [];
     let finished = false;
     // Presentation pacing only: every event is real, revealed at a readable rhythm.
@@ -177,7 +204,7 @@ export default function Console() {
     return { nodes, edges };
   }, [data, live]);
 
-  const agentState = phase === 'running' ? 'dolgozik' : data ? 'kész' : 'készenlétben';
+  const agentState = phase === 'running' || phase === 'proposing' ? 'dolgozik' : phase === 'review' ? 'jóváhagyásra vár' : data ? 'kész' : 'készenlétben';
   const onRef = (ref: string) => {
     if (!data) return;
     const a = data.anomalies.find((x) => `${x.type}:${x.ref_id}` === ref);
@@ -223,14 +250,23 @@ export default function Console() {
                 <p className="lede">A megbízás a fuvarszervezőben van, a várakozás a telematikában, a számla a számlázóban, a CMR az archívumban, a göngyöleg a raktárban. Az agent összeveti őket, és tételesen, euróban, bizonyítékkal megmutatja, ami elveszik.</p>
               </div>
               <div className="gx-actions">
-                <button className="gx-btn primary" disabled={phase === 'running'} onClick={() => run('demo-files')}><IconPlay /> Demó exportok elemzése</button>
-                <label className={`gx-btn ghost ${phase === 'running' ? 'off' : ''}`}>
-                  <IconUpload /> Saját exportok feltöltése
-                  <input ref={fileRef} type="file" multiple accept=".csv,.txt,.xlsx" disabled={phase === 'running'} onChange={() => fileRef.current?.files?.length && run('upload')} />
+                <button className="gx-btn primary" disabled={phase !== 'idle'} onClick={() => run('demo-files')}><IconPlay /> Demó exportok elemzése</button>
+                <label className={`gx-btn ghost ${phase !== 'idle' ? 'off' : ''}`}>
+                  <IconUpload /> {phase === 'proposing' ? 'Oszlopok felismerése…' : 'Saját exportok feltöltése'}
+                  <input ref={fileRef} type="file" multiple accept=".csv,.txt,.xlsx" disabled={phase !== 'idle'} onChange={() => fileRef.current?.files?.length && propose(Array.from(fileRef.current.files))} />
                 </label>
               </div>
             </div>
-            <div className={`gx-panel flowpanel ${phase}`}><FlowGraph nodes={graph.nodes} edges={graph.edges} /></div>
+            {review && (phase === 'review' || phase === 'proposing') ? (
+              <MappingReview
+                sources={review.sources} ai={review.ai} busy={phase === 'proposing'}
+                onConfirm={(c) => run('upload', c)}
+                onCancel={() => { setReview(null); setPhase('idle'); say('Feltöltés megszakítva, semmi nem töltődött be.'); }}
+                onEntity={(source, entity) => propose(picked, { ...review.entities, [source]: entity })}
+              />
+            ) : (
+              <div className={`gx-panel flowpanel ${phase}`}><FlowGraph nodes={graph.nodes} edges={graph.edges} /></div>
+            )}
             <div className="gx-panel term" ref={logRef} aria-live="polite">
               <div className="term-h"><span /><span /><span /><em>agent-napló</em></div>
               {log.length === 0 && <p className="muted">Válassz adatforrást. Az agent lépésről lépésre itt naplózza, mit csinál.</p>}

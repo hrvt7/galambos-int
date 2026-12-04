@@ -88,3 +88,18 @@ describe('assistant loop', () => {
     expect(res.rejected).toEqual(['ORD-2026-99999']);
   });
 });
+
+describe('observability hooks', () => {
+  it('reports every model call, tool call and guard decision to an optional tracer, without changing the answer', async () => {
+    const o = runTool(ctx, 'get_overview', {}) as Out;
+    const turns = [{ tool: 'get_overview', input: {} }, { answer: 'Kb. 99 999 € folyik el.', cited: [] }, { answer: `${Math.round(o.recoverable_eur)} € biztosan visszanyerhető.`, cited: [] }];
+    const plain = await ask({ client: script(turns), ctx, question: 'Mennyi pénz folyik el?' });
+    const seen = { llm: 0, tools: [] as string[], guards: [] as boolean[] };
+    const traced = await ask({
+      client: script(turns), ctx, question: 'Mennyi pénz folyik el?',
+      trace: { llm: async (_i, call) => { seen.llm++; return call(); }, tool: (name, _in, run) => { seen.tools.push(name); return run(); }, guard: (g) => { seen.guards.push(g.sentBack); } },
+    });
+    expect(traced.answer).toBe(plain.answer);
+    expect(seen).toEqual({ llm: 3, tools: ['get_overview'], guards: [true, false] });
+  });
+});

@@ -14,6 +14,13 @@ export type AssistantEvent =
   | { t: 'answer'; text: string; cited: string[]; rejected: string[]; unverified: string[]; corrected: boolean }
   | { t: 'error'; message: string };
 
+/** Optional observability hooks (see lib/gi/observability). The assistant itself stays free of any tracing library. */
+export interface AskTrace {
+  llm: (info: { turn: number; model: string; lastMessage: unknown }, call: () => Promise<Pick<Anthropic.Message, 'content' | 'usage'>>) => Promise<Pick<Anthropic.Message, 'content' | 'usage'>>;
+  tool: (name: string, input: unknown, run: () => unknown) => unknown;
+  guard: (info: { unverified: string[]; rejected: string[]; sentBack: boolean }) => void;
+}
+
 const SUBMIT: Anthropic.Tool = {
   name: 'submit_answer',
   description: 'A végső válasz a vezetőnek, a felhasznált hivatkozásokkal.',
@@ -84,8 +91,9 @@ export async function ask(opts: {
   history?: { q: string; a: string }[];
   model?: string;
   onEvent?: (e: AssistantEvent) => void;
+  trace?: AskTrace;
 }): Promise<{ answer: string; cited: string[]; rejected: string[]; unverified: string[]; steps: number; usage: { input: number; output: number } }> {
-  const { client, ctx, question, history = [], model = DEFAULT_MODEL, onEvent = () => {} } = opts;
+  const { client, ctx, question, history = [], model = DEFAULT_MODEL, onEvent = () => {}, trace } = opts;
   const messages: Anthropic.MessageParam[] = [];
   for (const h of history.slice(-4)) messages.push({ role: 'user', content: h.q }, { role: 'assistant', content: h.a });
   messages.push({ role: 'user', content: question });
@@ -96,7 +104,8 @@ export async function ask(opts: {
   const usage = { input: 0, output: 0 };
 
   for (let turn = 0; turn < MAX_STEPS + 4; turn++) {
-    const res = await client.messages.create({ model, max_tokens: 2000, system: SYSTEM, tools, tool_choice: { type: 'auto' }, messages });
+    const call = () => client.messages.create({ model, max_tokens: 2000, system: SYSTEM, tools, tool_choice: { type: 'auto' }, messages });
+    const res = trace ? await trace.llm({ turn: turn + 1, model, lastMessage: messages[messages.length - 1].content }, call) : await call();
     usage.input += res.usage.input_tokens; usage.output += res.usage.output_tokens;
     messages.push({ role: 'assistant', content: res.content as Anthropic.ContentBlockParam[] });
     const uses = res.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
@@ -109,7 +118,9 @@ export async function ask(opts: {
       const cited = (inp.cited ?? []).filter((c) => all.includes(c));
       const rejected = (inp.cited ?? []).filter((c) => !all.includes(c));
       const unverified = unverifiedNumbers(answer, known);
-      if ((unverified.length || rejected.length) && !corrected) {
+      const sendBack = (unverified.length > 0 || rejected.length > 0) && !corrected;
+      trace?.guard({ unverified, rejected, sentBack: sendBack });
+      if (sendBack) {
         corrected = true;
         messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: submit.id, is_error: true, content: `A válasz nem ment ki. ${unverified.length ? `Ezek a számok nem szerepelnek egyetlen eszköz kimenetében sem: ${unverified.join(', ')}. Csak eszközből kapott számot írj, vagy kérd le a hiányzó adatot.` : ''} ${rejected.length ? `Ezeket a hivatkozásokat nem eszközből kaptad: ${rejected.join(', ')}.` : ''} Javítsd, és hívd újra a submit_answer eszközt.` }] });
         onEvent({ t: 'step', tool: 'ellenőrzés', input: {}, summary: `${unverified.length} ellenőrizhetetlen szám, ${rejected.length} hivatkozás – javításra visszaküldve` });
@@ -125,7 +136,7 @@ export async function ask(opts: {
     const results: Anthropic.ToolResultBlockParam[] = [];
     for (const u of uses) {
       steps++;
-      const out = steps > MAX_STEPS ? { error: 'Elérted a lépéskorlátot, most válaszolj a submit_answer eszközzel.' } : runTool(ctx, u.name, u.input);
+      const out = steps > MAX_STEPS ? { error: 'Elérted a lépéskorlátot, most válaszolj a submit_answer eszközzel.' } : (trace ? trace.tool(u.name, u.input, () => runTool(ctx, u.name, u.input)) : runTool(ctx, u.name, u.input));
       const text = JSON.stringify(out);
       seenText.push(text);
       collectNumbers(out, known);

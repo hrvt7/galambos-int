@@ -3,7 +3,8 @@ import Anthropic from '@anthropic-ai/sdk';
 import { isAuthed } from '../../../../lib/auth';
 import { demoContext, runTool } from '../../../../lib/gi/assistant/tools';
 import { ask, type AssistantEvent } from '../../../../lib/gi/assistant/assistant';
-import type { MessagesClient } from '../../../../lib/ai/extract';
+import { DEFAULT_MODEL, type MessagesClient } from '../../../../lib/ai/extract';
+import { traceQuestion } from '../../../../lib/gi/observability/langfuse';
 
 export const runtime = 'nodejs';
 export const maxDuration = 120;
@@ -43,7 +44,8 @@ export async function POST(req: Request) {
     async start(controller) {
       const send = (e: AssistantEvent) => controller.enqueue(enc.encode(JSON.stringify(e) + '\n'));
       try {
-        await ask({ client: fake ? fakeAssistant() : new Anthropic(), ctx: demoContext(), question, history, onEvent: send });
+        const client = fake ? fakeAssistant() : new Anthropic();
+        await traceQuestion({ question, dataset: 'demo', model: DEFAULT_MODEL }, (trace) => ask({ client, ctx: demoContext(), question, history, onEvent: send, trace }));
       } catch (err) {
         send({ t: 'error', message: err instanceof Error ? err.message : String(err) });
       } finally {

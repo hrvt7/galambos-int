@@ -1,11 +1,11 @@
 'use client';
 // "Kérdezd az agentet" – the management assistant panel. Streams tool steps, then a verified answer.
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
-import type { AssistantEvent } from '../../lib/gi/assistant/assistant';
+import type { AssistantEvent, DocSource } from '../../lib/gi/assistant/assistant';
 
 const TOOL_LABEL: Record<string, string> = {
   get_overview: 'áttekintés', find_anomalies: 'eltérések szűrése', get_anomaly: 'eltérés részletei', partner_profile: 'partnerprofil',
-  margin_ranking: 'fedezet-rangsor', order_details: 'fuvar adatai', site_waiting: 'várakozás telephelyenként', ellenőrzés: 'ellenőrzés',
+  search_documents: 'keresés a szerződésekben', get_document: 'dokumentum megnyitása', margin_ranking: 'fedezet-rangsor', order_details: 'fuvar adatai', site_waiting: 'várakozás telephelyenként', ellenőrzés: 'ellenőrzés',
 };
 const SUGGEST = [
   'Mennyi pénzt tudunk visszaszerezni, és hol kezdjük?',
@@ -13,12 +13,14 @@ const SUGGEST = [
   'Melyik ügyfélen a legkisebb a fedezet?',
   'Hol várnak a legtöbbet a sofőrjeink lerakáskor?',
   'Mi történt az ORD-2026-00728 fuvarral?',
+  'Mit mond az S07 szerződése a pótdíjakról?',
 ];
 interface Turn {
   q: string;
   steps: { tool: string; summary: string }[];
   answer?: string;
   cited?: string[];
+  sources?: DocSource[];
   unverified?: string[];
   rejected?: string[];
   corrected?: boolean;
@@ -59,7 +61,7 @@ export default function AskPanel({ onRef }: { onRef: (ref: string) => void }) {
           if (!line) continue;
           const e = JSON.parse(line) as AssistantEvent;
           if (e.t === 'step') patch((t) => ({ ...t, steps: [...t.steps, { tool: e.tool, summary: e.summary }] }));
-          else if (e.t === 'answer') patch((t) => ({ ...t, answer: e.text, cited: e.cited, unverified: e.unverified, rejected: e.rejected, corrected: e.corrected, busy: false }));
+          else if (e.t === 'answer') patch((t) => ({ ...t, answer: e.text, cited: e.cited, sources: e.sources, unverified: e.unverified, rejected: e.rejected, corrected: e.corrected, busy: false }));
           else if (e.t === 'error') patch((t) => ({ ...t, error: e.message, busy: false }));
         }
       }
@@ -104,7 +106,7 @@ export default function AskPanel({ onRef }: { onRef: (ref: string) => void }) {
           <div className="ask-body" ref={box}>
             {turns.length === 0 && (
               <div className="ask-empty">
-                <p>Kérdezz a fuvarokról, partnerekről, fedezetről vagy az eltérésekről. Az agent az adatból válaszol, és minden számot ellenőrzünk, mielőtt eléd kerül.</p>
+                <p>Kérdezz a fuvarokról, partnerekről, fedezetről, az eltérésekről vagy a szerződések feltételeiről. Az agent az adatból válaszol, és minden számot ellenőrzünk, mielőtt eléd kerül.</p>
                 <div className="chips">{SUGGEST.map((s) => <button key={s} onClick={() => send(s)}>{s}</button>)}</div>
               </div>
             )}
@@ -121,6 +123,17 @@ export default function AskPanel({ onRef }: { onRef: (ref: string) => void }) {
                 {t.answer && (
                   <div className="a">
                     {render(t.answer)}
+                    {!!t.sources?.length && (
+                      <div className="srcs">
+                        <span className="srcs-h">Forrás a dokumentumokból</span>
+                        {t.sources.map((s) => (
+                          <details key={s.ref}>
+                            <summary><code>{s.ref}</code> {s.document} · {s.section_no}. pont ({s.section_title}) · {s.page}. oldal</summary>
+                            <blockquote>{s.text}</blockquote>
+                          </details>
+                        ))}
+                      </div>
+                    )}
                     <div className={`verify ${t.unverified?.length ? 'warn' : ''}`}>
                       {t.unverified?.length ? `⚠ Nem ellenőrizhető szám: ${t.unverified.join(', ')}` : `✓ Minden szám eszközből${t.corrected ? ' (egy javítási kör után)' : ''}`}
                       {!!t.rejected?.length && <span> · {t.rejected.length} hivatkozás elutasítva</span>}

@@ -292,3 +292,10 @@ body:has(.gx) { background: #050607; }
 .gx-note { margin: 0 0 14px; padding: 10px 14px; border: 1px solid var(--line, rgba(255,255,255,.12)); border-radius: 10px; font-size: 13px; line-height: 1.5; }
 .gx-note.warn { border-color: var(--mid); }
 .gx-note ul { margin: 6px 0 0; padding-left: 18px; }
+
+.ask .srcs { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,.08); font-size: 12.5px; }
+.ask .srcs-h { display: block; margin-bottom: 6px; opacity: .6; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+.ask .srcs details { margin: 4px 0; }
+.ask .srcs summary { cursor: pointer; line-height: 1.45; }
+.ask .srcs summary code { color: var(--ac); margin-right: 4px; }
+.ask .srcs blockquote { margin: 6px 0 8px; padding: 8px 10px; border-left: 2px solid var(--ac); background: rgba(255,255,255,.04); border-radius: 0 6px 6px 0; line-height: 1.5; }

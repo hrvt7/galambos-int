@@ -1,245 +1,365 @@
 'use client';
-import { useMemo, useRef, useState } from 'react';
-import type { ConsolePayload } from '../../lib/gi/service';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ConsolePayload, FileReport, RunEvent } from '../../lib/gi/service';
+import { FlowGraph, type FlowEdge, type FlowNode, type NodeState } from './flow';
 
 type A = ConsolePayload['anomalies'][number];
 type Tab = 'overview' | 'anomalies' | 'import' | 'eval';
+type Phase = 'idle' | 'running' | 'done';
 
 const eur = (n: number) => `${Math.round(n).toLocaleString('hu-HU')} €`;
+const num = (n: number) => n.toLocaleString('hu-HU');
 const money = (n: number | null, cur: string | null) =>
   n == null ? '–' : cur === 'HUF' ? `${Math.round(n).toLocaleString('hu-HU')} Ft` : cur === 'EUR' ? `${n.toLocaleString('hu-HU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} €` : n.toLocaleString('hu-HU');
 const pct = (x: number) => `${(x * 100).toFixed(1).replace('.', ',')}%`;
 const GROUPS = ['bevétel', 'költség', 'kockázat', 'működés'] as const;
 const GROUP_LABEL: Record<string, string> = { bevétel: 'Elmaradt bevétel', költség: 'Túlfizetett költség', kockázat: 'Kockázat', működés: 'Működés' };
+const SEV = ['high', 'medium', 'low'] as const;
 const SEV_LABEL: Record<string, string> = { high: 'Magas', medium: 'Közepes', low: 'Alacsony' };
 const TABLE_LABEL: Record<string, string> = {
   transport_orders: 'Megbízás', invoice_lines: 'Számlasor', invoices: 'Számla', shipment_events: 'GPS-esemény', documents: 'Dokumentum',
   tariffs: 'Tarifa', warehouse_movements: 'Raktármozgás', cost_items: 'Költségtétel', locations: 'Telephely',
 };
 const HIDE = new Set(['org_id', 'import_id', 'source', 'extraction_confidence', 'confidence', 'lat', 'lon']);
-const STEPS = ['Fájlok beolvasása', 'Oszlopok felismerése', 'Normalizálás, duplikátumszűrés', '12 szabály futtatása'];
+const SRC_DEFAULT = ['Megbízások', 'Telematika', 'CMR / POD', 'Számlák'];
+const SRC_LABEL: Record<string, string> = { transport_orders: 'Megbízások', shipment_events: 'Telematika', documents: 'CMR / POD', invoice_lines: 'Számlák' };
+const clock = () => new Date().toLocaleTimeString('hu-HU', { hour12: false });
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface Live {
+  sources: { label: string; file?: string; rows?: number; state: NodeState }[];
+  load: NodeState; rules: NodeState; findings: NodeState; priority: NodeState;
+  rows: number; rejected: number; dups: number;
+  byType?: ConsolePayload['byType'];
+}
+const emptyLive = (): Live => ({ sources: SRC_DEFAULT.map((label) => ({ label, state: 'idle' })), load: 'idle', rules: 'idle', findings: 'idle', priority: 'idle', rows: 0, rejected: 0, dups: 0 });
 
 export default function Console() {
   const [data, setData] = useState<ConsolePayload | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<Phase>('idle');
+  const [live, setLive] = useState<Live>(emptyLive);
+  const [log, setLog] = useState<{ t: string; m: string; k?: 'ok' | 'warn' | 'err' }[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('overview');
   const [sel, setSel] = useState<A | null>(null);
   const [group, setGroup] = useState<string>('all');
+  const [sev, setSev] = useState<string>('all');
   const [type, setType] = useState<string>('all');
   const [q, setQ] = useState('');
   const [status, setStatus] = useState<Record<string, 'task' | 'dismissed'>>({});
   const fileRef = useRef<HTMLInputElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
   const keyOf = (a: A) => `${a.type}|${a.ref_id}`;
+  const say = (m: string, k?: 'ok' | 'warn' | 'err') => setLog((l) => [...l, { t: clock(), m, k }]);
 
-  async function run(mode: 'demo-files' | 'generator' | 'upload') {
-    setBusy(true); setErr(null); setSel(null);
+  useEffect(() => { logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: 'smooth' }); }, [log]);
+  useEffect(() => { window.scrollTo({ top: 0 }); }, [tab, phase]);
+
+  async function run(mode: 'demo-files' | 'upload') {
+    setPhase('running'); setErr(null); setSel(null); setData(null); setLive(emptyLive()); setLog([]); setStatus({});
+    say(mode === 'demo-files' ? 'Agent indul · 4 demó export: fuvarszervező, telematika, archívum, számlázó' : 'Agent indul · feltöltött exportok');
     const fd = new FormData();
     fd.set('mode', mode);
     if (mode === 'upload') for (const f of Array.from(fileRef.current?.files ?? [])) fd.append('files', f);
+    const queue: RunEvent[] = [];
+    let finished = false;
+    // Presentation pacing only: every event is real, revealed at a readable rhythm.
+    const pacer = (async () => {
+      while (!finished || queue.length) {
+        const e = queue.shift();
+        if (!e) { await sleep(60); continue; }
+        await apply(e);
+        await sleep(e.t === 'file' ? 380 : 220);
+      }
+    })();
     try {
       const res = await fetch('/api/gi/run', { method: 'POST', body: fd });
-      const j = await res.json();
-      if (!res.ok) throw new Error(j.error ?? res.statusText);
-      setData(j); setTab('overview'); setStatus({});
+      if (!res.ok || !res.body) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error ?? res.statusText);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (line) queue.push(JSON.parse(line));
+        }
+      }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      queue.push({ t: 'error', message: e instanceof Error ? e.message : String(e) });
     } finally {
-      setBusy(false);
+      finished = true;
+      await pacer;
+    }
+  }
+
+  async function apply(e: RunEvent) {
+    if (e.t === 'start') {
+      setLive((l) => ({ ...l, sources: e.files.map((f, i) => ({ label: SRC_DEFAULT[i] ?? f, file: f, state: 'run' as NodeState })) }));
+      say(`${e.files.length} fájl beérkezett: ${e.files.join(', ')}`);
+    } else if (e.t === 'file') {
+      const r: FileReport = e.report;
+      setLive((l) => {
+        const sources = l.sources.map((s) => (s.file === r.file ? { ...s, label: SRC_LABEL[r.entity] ?? r.entityLabel, rows: r.stats.rows, state: 'done' as NodeState } : s));
+        return { ...l, sources, load: 'run', rows: l.rows + r.stats.rows, rejected: l.rejected + r.stats.errors, dups: l.dups + r.stats.duplicates };
+      });
+      const mapped = r.mapping.filter((m) => m.field).length;
+      say(`${r.file} → ${r.entityLabel} · ${mapped}/${r.mapping.length} oszlop felismerve · ${num(r.stats.ok)} sor betöltve`, 'ok');
+      if (r.stats.errors) say(`${r.file}: ${r.stats.errors} hibás sor visszautasítva (pl. ${r.errors[0]?.message ?? ''})`, 'warn');
+      if (r.stats.duplicates) say(`${r.file}: ${r.stats.duplicates} duplikált sor kiszűrve`, 'warn');
+      if (r.missingRequired.length) say(`${r.file}: hiányzó kötelező oszlop: ${r.missingRequired.join(', ')}`, 'err');
+    } else if (e.t === 'rules') {
+      setLive((l) => ({ ...l, load: 'done', rules: 'run' }));
+      say('12 ellenőrzés fut: számla ↔ megbízás ↔ GPS ↔ CMR ↔ tarifa ↔ raktár');
+      await sleep(700);
+      setLive((l) => ({ ...l, rules: 'done', findings: 'run', byType: e.byType }));
+      for (const b of e.byType.slice(0, 6)) say(`${b.label}: ${b.count} db${b.exposureEur ? ` · ${eur(b.exposureEur)}` : ''}`);
+      say(`Ellenőrzések kész · ${e.ms} ms`, 'ok');
+    } else if (e.t === 'done') {
+      setLive((l) => ({ ...l, findings: 'done', priority: 'run' }));
+      await sleep(500);
+      setLive((l) => ({ ...l, priority: 'done' }));
+      say(`Kész · ${e.payload.totals.anomalies} eltérés, ebből ${e.payload.totals.high} magas prioritású · visszanyerhető ${eur(e.payload.totals.recoverableEur)}`, 'ok');
+      await sleep(1100);
+      setData(e.payload); setTab('overview'); setPhase('done'); setGroup('all'); setSev('all'); setType('all');
+    } else if (e.t === 'error') {
+      setErr(e.message); setPhase('idle'); say(e.message, 'err');
     }
   }
 
   const list = useMemo(() => {
     if (!data) return [];
     const needle = q.trim().toLowerCase();
-    return data.anomalies.filter((a) => (group === 'all' || a.group === group) && (type === 'all' || a.type === type) && (!needle || `${a.title} ${a.counterparty} ${a.ref_id}`.toLowerCase().includes(needle)));
-  }, [data, group, type, q]);
+    return data.anomalies.filter((a) => (group === 'all' || a.group === group) && (sev === 'all' || a.severity === sev) && (type === 'all' || a.type === type) && (!needle || `${a.title} ${a.counterparty} ${a.ref_id}`.toLowerCase().includes(needle)));
+  }, [data, group, sev, type, q]);
 
-  const open = (a: A) => { setSel(a); setTab('anomalies'); };
+  const openList = (g: string, s: string) => { setGroup(g); setSev(s); setType('all'); setSel(null); setTab('anomalies'); };
+  const open = (a: A) => { setGroup('all'); setSev('all'); setType('all'); setSel(a); setTab('anomalies'); };
+
+  // ---- graph model: live run, or the finished result ----
+  const graph = useMemo(() => {
+    const done = !!data;
+    const sources = done ? data!.flow.sources.map((s) => ({ label: s.label, rows: s.rows as number | undefined, state: 'done' as NodeState })) : live.sources;
+    const nodes: FlowNode[] = sources.map((s, i) => ({ id: `s${i}`, col: 0, label: s.label, value: s.rows != null ? `${num(s.rows)} sor` : '…', state: s.state }));
+    const L = done ? data!.flow.load : { rows: live.rows, ok: live.rows - live.rejected - live.dups, rejected: live.rejected, duplicates: live.dups };
+    nodes.push({ id: 'load', col: 1, label: 'Betöltés és tisztítás', value: `${num(L.ok)} sor`, sub: `${L.rejected} hibás · ${L.duplicates} duplikált kiszűrve`, state: done ? 'done' : live.load, tone: 'accent' });
+    const total = done ? data!.totals.anomalies : (live.byType ?? []).reduce((s, b) => s + b.count, 0);
+    nodes.push({ id: 'rules', col: 2, label: '12 ellenőrzés', value: done || live.rules === 'done' ? `${total} eltérés` : '…', sub: done ? `${eur(data!.totals.exposureEur)} érintett összeg` : 'számla · GPS · CMR · tarifa', state: done ? 'done' : live.rules, tone: 'accent' });
+    const groups = GROUPS.map((g) => {
+      const fromData = data?.flow.groups.find((x) => x.group === g);
+      const types = (live.byType ?? []).filter((b) => b.group === g);
+      return { g, count: fromData?.count ?? types.reduce((s, b) => s + b.count, 0), exp: fromData?.exposureEur ?? types.reduce((s, b) => s + b.exposureEur, 0) };
+    });
+    groups.forEach((x) => nodes.push({ id: `g-${x.g}`, col: 3, label: GROUP_LABEL[x.g], value: `${x.count} db`, sub: x.exp ? eur(x.exp) : 'nem pénzbeli', state: done ? 'done' : live.findings, tone: x.g === 'bevétel' ? 'accent' : 'plain', onClick: done ? () => openList(x.g, 'all') : undefined }));
+    SEV.forEach((s) => nodes.push({ id: `p-${s}`, col: 4, label: SEV_LABEL[s], value: done ? `${data!.flow.severity[s]} db` : '…', state: done ? 'done' : live.priority, tone: s, onClick: done ? () => openList('all', s) : undefined }));
+    const edges: FlowEdge[] = [];
+    sources.forEach((s, i) => edges.push({ from: `s${i}`, to: 'load', weight: s.rows ?? 1 }));
+    edges.push({ from: 'load', to: 'rules', weight: L.ok || 1 });
+    groups.forEach((x) => edges.push({ from: 'rules', to: `g-${x.g}`, weight: x.count || 1 }));
+    if (data) {
+      for (const g of GROUPS) for (const s of SEV) {
+        const n = data.anomalies.filter((a) => a.group === g && a.severity === s).length;
+        if (n) edges.push({ from: `g-${g}`, to: `p-${s}`, weight: n });
+      }
+    } else GROUPS.forEach((g) => SEV.forEach((s) => edges.push({ from: `g-${g}`, to: `p-${s}`, weight: 1 })));
+    return { nodes, edges };
+  }, [data, live]);
+
+  const agentState = phase === 'running' ? 'dolgozik' : data ? 'kész' : 'készenlétben';
+  const reset = () => { setData(null); setPhase('idle'); setLive(emptyLive()); setLog([]); };
 
   return (
-    <div className="gi">
-      <header className="gi-top">
-        <div className="gi-brand">
-          <span className="gi-mark">GI</span>
-          <div>
-            <div className="gi-name">Galambos Intelligence</div>
-            <div className="gi-sub">{data ? data.org : 'Fuvar · számla · telematika · raktár egy helyen'}</div>
+    <div className="gx">
+      <aside className="gx-rail" aria-label="Navigáció">
+        <div className="gx-logo" aria-hidden><span>GI</span></div>
+        {data && phase === 'done' && ([['overview', 'Áttekintés', IconGrid], ['anomalies', 'Eltérések', IconList], ['import', 'Adatbetöltés', IconFile], ['eval', 'Mérés', IconTarget]] as const).map(([k, l, I]) => (
+          <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)} aria-label={l} title={l}><I /></button>
+        ))}
+      </aside>
+
+      <div className="gx-main">
+        <header className="gx-top">
+          <div className="gx-title">
+            <h1>Galambos Intelligence</h1>
+            <span className="crumb">/ {data ? data.org.replace(' (szintetikus demóadat)', '') : 'Nordvia Logisztika Kft.'}<em>szintetikus demóadat</em></span>
           </div>
-        </div>
-        {data && (
-          <div className="gi-meta">
-            <span>Időszak: {data.period.from} – {data.period.to}</span>
-            <span>Elemzés napja: {data.asOf}</span>
-            <span className="gi-pill">szintetikus demóadat</span>
-          </div>
-        )}
-      </header>
-
-      {!data && (
-        <section className="gi-start">
-          <h1>Hol folyik el a pénz a rendszereid között?</h1>
-          <p>A megbízás a fuvarszervezőben van, a várakozás a telematikában, a számla a számlázóban, a CMR az archívumban. A rendszer összeveti őket, és tételesen, euróban, bizonyítékkal megmutatja, ami elveszik.</p>
-          <div className="gi-sources">
-            <button className="gi-src primary" disabled={busy} onClick={() => run('demo-files')}>
-              <b>Demó exportok betöltése</b>
-              <span>4 fájl, ahogy a rendszerek kiadják: pontosvesszős CSV magyar fejléccel, német telematika helyi idővel, tabulált archívum, Excel-számlák. Benne hibás és duplikált sorok.</span>
-            </button>
-            <label className={`gi-src ${busy ? 'off' : ''}`}>
-              <b>Saját exportok feltöltése</b>
-              <span>CSV vagy XLSX, legfeljebb 8 fájl. Az oszlopokat a rendszer ismeri fel; amit nem, arra javaslatot ad.</span>
-              <input ref={fileRef} type="file" multiple accept=".csv,.txt,.xlsx" disabled={busy} onChange={() => fileRef.current?.files?.length && run('upload')} />
-            </label>
-          </div>
-          {busy && (
-            <ol className="gi-steps">
-              {STEPS.map((s) => <li key={s}><i />{s}</li>)}
-            </ol>
-          )}
-          {err && <p className="gi-err">{err}</p>}
-        </section>
-      )}
-
-      {data && (
-        <>
-          <nav className="gi-tabs">
-            {([['overview', 'Áttekintés'], ['anomalies', `Eltérések · ${data.totals.anomalies}`], ['import', 'Adatbetöltés'], ['eval', 'Mérés']] as [Tab, string][]).map(([k, l]) => (
-              <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}</button>
-            ))}
-            <span className="gi-spacer" />
-            <button className="gi-ghost" disabled={busy} onClick={() => setData(null)}>Új elemzés</button>
-          </nav>
-
-          {tab === 'overview' && (
-            <section className="gi-overview">
-              <div className="gi-kpis">
-                <div className="kpi money"><div className="k">Visszanyerhető pénz</div><div className="v">{eur(data.totals.recoverableEur)}</div><div className="s">ki nem számlázott bevétel + túlfizetett költség</div></div>
-                <div className="kpi"><div className="k">Kockázatban</div><div className="v">{eur(data.totals.exposureEur - data.totals.recoverableEur)}</div><div className="s">hiányzó POD, göngyöleg, költségnövekedés – becsült</div></div>
-                <div className="kpi"><div className="k">Magas prioritású tétel</div><div className="v">{data.totals.high}</div><div className="s">{data.totals.anomalies} eltérésből</div></div>
-                <div className="kpi"><div className="k">Feldolgozott sor</div><div className="v">{data.totals.rows.toLocaleString('hu-HU')}</div><div className="s">{data.source === 'import' ? `beolvasás ${(data.timing.importMs / 1000).toFixed(1).replace('.', ',')} mp · ` : ''}elemzés {data.timing.rulesMs} ms</div></div>
-              </div>
-
-              <div className="gi-two">
-                <div className="gi-card">
-                  <h2>Hol folyik el a pénz</h2>
-                  <div className="gi-legend">{GROUPS.map((g) => <span key={g} className={`g-${g}`}><i />{GROUP_LABEL[g]}</span>)}</div>
-                  <ul className="gi-bars">
-                    {data.byType.map((b) => (
-                      <li key={b.type}>
-                        <button onClick={() => { setType(b.type); setGroup('all'); setTab('anomalies'); }}>
-                          <span className="l">{b.label}<em>{b.count} db</em></span>
-                          <span className="bar"><span className={`g-${b.group}`} style={{ width: `${Math.max(1.5, (b.exposureEur / data.byType[0].exposureEur) * 100)}%` }} /></span>
-                          <span className="n">{b.exposureEur ? eur(b.exposureEur) : 'nem pénzbeli'}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-                <div className="gi-card">
-                  <h2>Mintázatok</h2>
-                  {data.insights.length === 0 && <p className="muted">Nincs ismétlődő minta.</p>}
-                  {data.insights.map((i) => (
-                    <div key={i.title} className="gi-insight"><b>{i.title}</b><p>{i.detail}</p></div>
-                  ))}
-                  <h2 style={{ marginTop: 22 }}>Első öt teendő</h2>
-                  <ol className="gi-top5">
-                    {data.anomalies.filter((a) => (a.group === 'bevétel' || a.group === 'költség') && a.type !== 'cost_increase').slice(0, 5).map((a) => (
-                      <li key={keyOf(a)}><button onClick={() => open(a)}><span>{a.title}</span><b>{eur(a.exposure_eur)}</b></button></li>
-                    ))}
-                  </ol>
-                </div>
-              </div>
-            </section>
-          )}
-
-          {tab === 'anomalies' && (
-            <section className="gi-split">
-              <div className="gi-listwrap">
-                <div className="gi-filters">
-                  <div className="chips">
-                    {['all', ...GROUPS].map((g) => <button key={g} className={group === g ? 'on' : ''} onClick={() => { setGroup(g); setType('all'); }}>{g === 'all' ? 'Mind' : GROUP_LABEL[g]}</button>)}
-                  </div>
-                  <div className="row">
-                    <select value={type} onChange={(e) => setType(e.target.value)}>
-                      <option value="all">Minden típus</option>
-                      {data.byType.map((b) => <option key={b.type} value={b.type}>{b.label} ({b.count})</option>)}
-                    </select>
-                    <input placeholder="Keresés: fuvarszám, partner…" value={q} onChange={(e) => setQ(e.target.value)} />
-                  </div>
-                </div>
-                <div className="gi-table">
-                  <table>
-                    <thead><tr><th>Prioritás</th><th>Eltérés</th><th>Partner</th><th className="r">Kitettség</th></tr></thead>
-                    <tbody>
-                      {list.map((a) => (
-                        <tr key={keyOf(a)} className={`${sel && keyOf(sel) === keyOf(a) ? 'on' : ''} ${status[keyOf(a)] ?? ''}`} onClick={() => { setSel(a); if (window.innerWidth < 1050) setTimeout(() => document.querySelector('.gi-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30); }}>
-                          <td><span className={`sev ${a.severity}`}>{SEV_LABEL[a.severity]}</span></td>
-                          <td><div className="t">{a.title}</div><div className="sub">{a.label}</div></td>
-                          <td className="sub">{a.counterparty}</td>
-                          <td className="r mono">{a.exposure_eur ? eur(a.exposure_eur) : '–'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {list.length === 0 && <p className="muted pad">Nincs a szűrésnek megfelelő tétel.</p>}
-                </div>
-              </div>
-              <aside className="gi-detail">
-                {!sel && <p className="muted">Válassz egy tételt: itt látod, miből számolta a rendszer, és mi a teendő.</p>}
-                {sel && <Detail a={sel} rows={data.evidenceRows} status={status[keyOf(sel)]} onStatus={(s) => setStatus({ ...status, [keyOf(sel)]: s })} />}
-              </aside>
-            </section>
-          )}
-
-          {tab === 'import' && (
-            <section className="gi-import">
-              {data.source === 'generator' && <p className="muted">Ez a futás közvetlenül a szintetikus adatbázison ment, fájlbetöltés nélkül.</p>}
-              {data.files.map((f) => (
-                <div key={f.file} className="gi-card">
-                  <div className="gi-filehead">
-                    <div><b className="mono">{f.file}</b><span className="muted"> → {f.entityLabel}</span></div>
-                    <span className="muted mono">{f.ms} ms</span>
-                  </div>
-                  <div className="gi-stat">
-                    <span><b>{f.stats.rows.toLocaleString('hu-HU')}</b> sor</span>
-                    <span className="ok"><b>{f.stats.ok.toLocaleString('hu-HU')}</b> betöltve</span>
-                    <span className="bad"><b>{f.stats.errors}</b> hibás sor visszautasítva</span>
-                    <span className="dup"><b>{f.stats.duplicates}</b> duplikált sor kiszűrve</span>
-                  </div>
-                  {f.missingRequired.length > 0 && <p className="gi-err">Hiányzó kötelező oszlop: {f.missingRequired.join(', ')}</p>}
-                  <div className="gi-map">
-                    {f.mapping.map((m) => (
-                      <div key={m.header} className={m.field ? '' : 'skip'}>
-                        <span>{m.header}</span><i>→</i><span className="mono">{m.field ?? 'kihagyva'}</span>
-                        {m.field && <em className={`src ${m.source}`}>{{ dictionary: 'szótár', saved: 'mentett', ai: 'AI-javaslat', manual: 'kézi', none: '' }[m.source]}</em>}
-                      </div>
-                    ))}
-                  </div>
-                  {f.errors.length > 0 && (
-                    <details>
-                      <summary>Visszautasított sorok (első {f.errors.length})</summary>
-                      <ul className="gi-errs">{f.errors.map((e, i) => <li key={i}><span className="mono">{e.row}. sor</span> {e.message}</li>)}</ul>
-                    </details>
-                  )}
-                </div>
+          {data && phase === 'done' && (
+            <nav className="gx-seg" aria-label="Nézetek">
+              {([['overview', 'Áttekintés'], ['anomalies', 'Eltérések'], ['import', 'Adatbetöltés'], ['eval', 'Mérés']] as [Tab, string][]).map(([k, l]) => (
+                <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{l}{k === 'anomalies' && <b>{data.totals.anomalies}</b>}</button>
               ))}
-            </section>
+            </nav>
           )}
+          <div className="gx-agent">
+            <span className={`pill ${phase}`}><i />Agent · {agentState}</span>
+            {data && phase === 'done' && <button className="gx-btn ghost sm" onClick={reset}>Új elemzés</button>}
+          </div>
+        </header>
 
-          {tab === 'eval' && (
-            <section className="gi-card">
-              <h2>Mérés a beültetett hibákon</h2>
-              {!data.evaluation && <p className="muted">Saját feltöltött adatnál nincs előre ismert helyes válasz, ezért itt nincs mérés.</p>}
-              {data.evaluation && (
-                <>
-                  <p className="muted">A szintetikus adatba előre ismert helyekre {data.evaluation.total.expected} hibát rejtettünk, mellé jogos, de gyanúsan hasonló eseteket (tolerancián belüli kerekítés, engedélyezett pótdíj, határidőn belül késő POD, helyesen kiszámlázott várakozás). Ez a gépezet helyességét méri, nem éles adaton elért eredmény.</p>
-                  <div className="gi-kpis small">
-                    <div className="kpi"><div className="k">Megtalálva</div><div className="v">{data.evaluation.total.truePositives} / {data.evaluation.total.expected}</div></div>
-                    <div className="kpi"><div className="k">Téves riasztás</div><div className="v">{data.evaluation.total.found - data.evaluation.total.truePositives}</div></div>
-                    <div className="kpi"><div className="k">Precision</div><div className="v">{pct(data.evaluation.total.precision)}</div></div>
-                    <div className="kpi"><div className="k">Recall</div><div className="v">{pct(data.evaluation.total.recall)}</div></div>
-                  </div>
-                  <table className="gi-evt">
+        {phase !== 'done' && (
+          <section className="gx-run">
+            <div className="gx-run-head">
+              <div>
+                <p className="eyebrow">Fuvar · számla · telematika · raktár</p>
+                <h2>Hol folyik el a pénz a rendszereid között?</h2>
+                <p className="lede">A megbízás a fuvarszervezőben van, a várakozás a telematikában, a számla a számlázóban, a CMR az archívumban. Az agent összeveti őket, és tételesen, euróban, bizonyítékkal megmutatja, ami elveszik.</p>
+              </div>
+              <div className="gx-actions">
+                <button className="gx-btn primary" disabled={phase === 'running'} onClick={() => run('demo-files')}><IconPlay /> Demó exportok elemzése</button>
+                <label className={`gx-btn ghost ${phase === 'running' ? 'off' : ''}`}>
+                  <IconUpload /> Saját exportok feltöltése
+                  <input ref={fileRef} type="file" multiple accept=".csv,.txt,.xlsx" disabled={phase === 'running'} onChange={() => fileRef.current?.files?.length && run('upload')} />
+                </label>
+              </div>
+            </div>
+            <div className={`gx-panel flowpanel ${phase}`}><FlowGraph nodes={graph.nodes} edges={graph.edges} /></div>
+            <div className="gx-panel term" ref={logRef} aria-live="polite">
+              <div className="term-h"><span /><span /><span /><em>agent-napló</em></div>
+              {log.length === 0 && <p className="muted">Válassz adatforrást. Az agent lépésről lépésre itt naplózza, mit csinál.</p>}
+              {log.map((l, i) => <div key={i} className={`ln ln-${l.k ?? 'info'}`}><time>{l.t}</time><span>{l.m}</span></div>)}
+            </div>
+            {err && <p className="gx-err">{err}</p>}
+          </section>
+        )}
+
+        {data && phase === 'done' && tab === 'overview' && (
+          <section className="gx-ov">
+            <div className="gx-kpis">
+              <Kpi accent k="Visszanyerhető pénz" v={eur(data.totals.recoverableEur)} s="ki nem számlázott bevétel + túlfizetett költség" />
+              <Kpi k="Kockázatban" v={eur(data.totals.exposureEur - data.totals.recoverableEur)} s="hiányzó POD, göngyöleg, költségnövekedés · becsült" />
+              <Kpi k="Magas prioritás" v={`${data.totals.high}`} s={`${data.totals.anomalies} eltérésből`} bar={[data.flow.severity.high, data.flow.severity.medium, data.flow.severity.low]} />
+              <Kpi k="Feldolgozott sor" v={num(data.totals.rows)} s={`${data.source === 'import' ? `beolvasás ${(data.timing.importMs / 1000).toFixed(1).replace('.', ',')} mp · ` : ''}elemzés ${data.timing.rulesMs} ms`} />
+            </div>
+            <div className="gx-panel flowpanel done">
+              <div className="ph"><h3>Elemzési folyamat</h3><span className="muted">Kattints egy csoportra vagy prioritásra</span></div>
+              <FlowGraph nodes={graph.nodes} edges={graph.edges} />
+            </div>
+            <div className="gx-two">
+              <div className="gx-panel">
+                <div className="ph"><h3>Hol folyik el a pénz</h3></div>
+                <ul className="gx-bars">
+                  {data.byType.map((b) => (
+                    <li key={b.type}>
+                      <button onClick={() => { setType(b.type); setGroup('all'); setSev('all'); setSel(null); setTab('anomalies'); }}>
+                        <span className="l">{b.label}<em>{b.count} db</em></span>
+                        <span className="bar"><span className={`g-${b.group}`} style={{ width: `${Math.max(1.5, (b.exposureEur / Math.max(1, data.byType[0].exposureEur)) * 100)}%` }} /></span>
+                        <span className="n">{b.exposureEur ? eur(b.exposureEur) : '—'}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div className="gx-panel">
+                <div className="ph"><h3>Az agent javaslata</h3></div>
+                {data.insights.map((i) => <div key={i.title} className="gx-insight"><b>{i.title}</b><p>{i.detail}</p></div>)}
+                <p className="eyebrow" style={{ marginTop: 18 }}>Első öt teendő</p>
+                <ol className="gx-top5">
+                  {data.anomalies.filter((a) => (a.group === 'bevétel' || a.group === 'költség') && a.type !== 'cost_increase').slice(0, 5).map((a) => (
+                    <li key={keyOf(a)}><button onClick={() => open(a)}><span>{a.title}</span><b>{eur(a.exposure_eur)}</b></button></li>
+                  ))}
+                </ol>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {data && phase === 'done' && tab === 'anomalies' && (
+          <section className="gx-split">
+            <div className="gx-listwrap">
+              <div className="gx-filters">
+                <div className="chips">
+                  {['all', ...GROUPS].map((g) => <button key={g} className={group === g ? 'on' : ''} onClick={() => { setGroup(g); setType('all'); }}>{g === 'all' ? 'Mind' : GROUP_LABEL[g]}</button>)}
+                </div>
+                <div className="chips">
+                  {['all', ...SEV].map((s) => <button key={s} className={`sv ${s} ${sev === s ? 'on' : ''}`} onClick={() => setSev(s)}>{s === 'all' ? 'Minden prioritás' : SEV_LABEL[s]}</button>)}
+                </div>
+                <div className="row">
+                  <select value={type} onChange={(e) => setType(e.target.value)} aria-label="Típus">
+                    <option value="all">Minden típus</option>
+                    {data.byType.map((b) => <option key={b.type} value={b.type}>{b.label} ({b.count})</option>)}
+                  </select>
+                  <input placeholder="Keresés: fuvarszám, partner…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Keresés" />
+                </div>
+              </div>
+              <div className="gx-table">
+                <table>
+                  <thead><tr><th>Prioritás</th><th>Eltérés</th><th>Partner</th><th className="r">Kitettség</th></tr></thead>
+                  <tbody>
+                    {list.map((a) => (
+                      <tr key={keyOf(a)} tabIndex={0} className={`${sel && keyOf(sel) === keyOf(a) ? 'on' : ''} ${status[keyOf(a)] ?? ''}`}
+                        onKeyDown={(ev) => { if (ev.key === 'Enter') setSel(a); }}
+                        onClick={() => { setSel(a); if (window.innerWidth < 1050) setTimeout(() => document.querySelector('.gx-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30); }}>
+                        <td><span className={`sev ${a.severity}`}>{SEV_LABEL[a.severity]}</span></td>
+                        <td><div className="t">{a.title}</div><div className="sub">{a.label}</div></td>
+                        <td className="sub">{a.counterparty}</td>
+                        <td className="r mono">{a.exposure_eur ? eur(a.exposure_eur) : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {list.length === 0 && <p className="muted pad">Nincs a szűrésnek megfelelő tétel.</p>}
+              </div>
+            </div>
+            <aside className={`gx-detail ${sel ? 'has' : ''}`}>
+              {!sel && <p className="muted">Válassz egy tételt: itt látod, miből számolta az agent, és mi a teendő.</p>}
+              {sel && <Detail key={keyOf(sel)} a={sel} rows={data.evidenceRows} status={status[keyOf(sel)]} onStatus={(s) => setStatus({ ...status, [keyOf(sel)]: s })} />}
+            </aside>
+          </section>
+        )}
+
+        {data && phase === 'done' && tab === 'import' && (
+          <section className="gx-import">
+            {data.files.map((f) => (
+              <div key={f.file} className="gx-panel">
+                <div className="ph"><h3><span className="mono">{f.file}</span> <span className="muted">→ {f.entityLabel}</span></h3><span className="muted mono">{f.ms} ms</span></div>
+                <div className="gx-stat">
+                  <span><b>{num(f.stats.rows)}</b> sor</span>
+                  <span className="ok"><b>{num(f.stats.ok)}</b> betöltve</span>
+                  <span className="bad"><b>{f.stats.errors}</b> hibás sor visszautasítva</span>
+                  <span className="dup"><b>{f.stats.duplicates}</b> duplikált sor kiszűrve</span>
+                </div>
+                {f.missingRequired.length > 0 && <p className="gx-err">Hiányzó kötelező oszlop: {f.missingRequired.join(', ')}</p>}
+                <div className="gx-map">
+                  {f.mapping.map((m) => (
+                    <div key={m.header} className={m.field ? '' : 'skip'}>
+                      <span>{m.header}</span><i>→</i><span className="mono">{m.field ?? 'kihagyva'}</span>
+                      {m.field && <em className={`src ${m.source}`}>{{ dictionary: 'szótár', saved: 'mentett', ai: 'AI-javaslat', manual: 'kézi', none: '' }[m.source]}</em>}
+                    </div>
+                  ))}
+                </div>
+                {f.errors.length > 0 && (
+                  <details>
+                    <summary>Visszautasított sorok (első {f.errors.length})</summary>
+                    <ul className="gx-errs">{f.errors.map((e, i) => <li key={i}><span className="mono">{e.row}. sor</span> {e.message}</li>)}</ul>
+                  </details>
+                )}
+              </div>
+            ))}
+          </section>
+        )}
+
+        {data && phase === 'done' && tab === 'eval' && (
+          <section className="gx-panel">
+            <div className="ph"><h3>Mérés a beültetett hibákon</h3></div>
+            {!data.evaluation && <p className="muted">Saját feltöltött adatnál nincs előre ismert helyes válasz, ezért itt nincs mérés.</p>}
+            {data.evaluation && (
+              <>
+                <p className="muted">A szintetikus adatba előre ismert helyekre {data.evaluation.total.expected} hibát rejtettünk, mellé jogos, de gyanúsan hasonló eseteket. Ez a gépezet helyességét méri, nem éles adaton elért eredmény.</p>
+                <div className="gx-kpis small">
+                  <Kpi k="Megtalálva" v={`${data.evaluation.total.truePositives} / ${data.evaluation.total.expected}`} />
+                  <Kpi k="Téves riasztás" v={`${data.evaluation.total.found - data.evaluation.total.truePositives}`} />
+                  <Kpi k="Precision" v={pct(data.evaluation.total.precision)} />
+                  <Kpi k="Recall" v={pct(data.evaluation.total.recall)} />
+                </div>
+                <div className="gx-table plain">
+                  <table>
                     <thead><tr><th>Típus</th><th className="r">Elrejtve</th><th className="r">Jelezve</th><th className="r">Helyes</th><th className="r">Precision</th><th className="r">Recall</th></tr></thead>
                     <tbody>
                       {data.evaluation.byType.map((s) => (
@@ -247,23 +367,32 @@ export default function Console() {
                       ))}
                     </tbody>
                   </table>
-                </>
-              )}
-            </section>
-          )}
-        </>
-      )}
+                </div>
+              </>
+            )}
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Kpi({ k, v, s, accent, bar }: { k: string; v: string; s?: string; accent?: boolean; bar?: number[] }) {
+  const total = bar ? bar.reduce((a, b) => a + b, 0) || 1 : 1;
+  return (
+    <div className={`kpi ${accent ? 'accent' : ''}`}>
+      <div className="k">{k}</div>
+      <div className="v">{v}</div>
+      {bar && <div className="kbar">{bar.map((b, i) => <span key={i} style={{ width: `${(b / total) * 100}%` }} />)}</div>}
+      {s && <div className="s">{s}</div>}
     </div>
   );
 }
 
 function Detail({ a, rows, status, onStatus }: { a: A; rows: ConsolePayload['evidenceRows']; status?: 'task' | 'dismissed'; onStatus: (s: 'task' | 'dismissed') => void }) {
   return (
-    <div className="gi-det">
-      <div className="head">
-        <span className={`sev ${a.severity}`}>{SEV_LABEL[a.severity]}</span>
-        <span className="muted">{a.label}</span>
-      </div>
+    <div className="gx-det">
+      <div className="head"><span className={`sev ${a.severity}`}>{SEV_LABEL[a.severity]}</span><span className="muted">{a.label}</span></div>
       <h3>{a.title}</h3>
       <p className="exp">{a.explanation}</p>
       {(a.expected_value != null || a.actual_value != null) && a.currency && (
@@ -274,12 +403,12 @@ function Detail({ a, rows, status, onStatus }: { a: A; rows: ConsolePayload['evi
         </div>
       )}
       <div className="figs two">
-        <div><span>Kitettség</span><b>{a.exposure_eur ? eur(a.exposure_eur) : '–'}</b></div>
+        <div><span>Kitettség</span><b>{a.exposure_eur ? eur(a.exposure_eur) : '—'}</b></div>
         <div><span>Bizonyosság</span><b>{Math.round(a.confidence * 100)}%</b></div>
       </div>
       <div className="act"><span>Javasolt lépés</span><p>{a.recommended_action}</p></div>
       <h4>Bizonyíték · {a.evidence.length} forrássor</h4>
-      <ul className="ev">
+      <ol className="ev">
         {a.evidence.map((e, i) => {
           const row = rows[`${e.source_table}:${e.source_id}`];
           return (
@@ -293,11 +422,19 @@ function Detail({ a, rows, status, onStatus }: { a: A; rows: ConsolePayload['evi
             </li>
           );
         })}
-      </ul>
+      </ol>
       <div className="btns">
-        <button className={status === 'task' ? 'on' : ''} onClick={() => onStatus('task')}>{status === 'task' ? 'Feladatként kiadva' : 'Feladatként kiadom'}</button>
+        <button className={status === 'task' ? 'on' : ''} onClick={() => onStatus('task')}>{status === 'task' ? '✓ Feladatként kiadva' : 'Feladatként kiadom'}</button>
         <button className={`ghost ${status === 'dismissed' ? 'on' : ''}`} onClick={() => onStatus('dismissed')}>{status === 'dismissed' ? 'Elvetve' : 'Elvetem'}</button>
       </div>
     </div>
   );
 }
+
+const ico = { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
+function IconGrid() { return <svg {...ico}><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></svg>; }
+function IconList() { return <svg {...ico}><path d="M8 6h13M8 12h13M8 18h13" /><circle cx="4" cy="6" r="1" /><circle cx="4" cy="12" r="1" /><circle cx="4" cy="18" r="1" /></svg>; }
+function IconFile() { return <svg {...ico}><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></svg>; }
+function IconTarget() { return <svg {...ico}><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="5" /><circle cx="12" cy="12" r="1.2" /></svg>; }
+function IconPlay() { return <svg {...ico} width={15} height={15}><path d="M7 5l12 7-12 7z" fill="currentColor" /></svg>; }
+function IconUpload() { return <svg {...ico} width={15} height={15}><path d="M12 16V4M7 9l5-5 5 5M5 20h14" /></svg>; }

@@ -40,7 +40,22 @@ export interface FileReport {
   errors: { row: number; message: string }[];
   ms: number;
 }
+export type RunEvent =
+  | { t: 'start'; files: string[] }
+  | { t: 'file'; report: FileReport }
+  | { t: 'rules'; byType: ConsolePayload['byType']; ms: number }
+  | { t: 'done'; payload: ConsolePayload }
+  | { t: 'error'; message: string };
+
+export interface FlowSummary {
+  sources: { key: string; label: string; rows: number }[];
+  load: { rows: number; ok: number; rejected: number; duplicates: number };
+  groups: { group: string; count: number; exposureEur: number }[];
+  severity: { high: number; medium: number; low: number };
+}
+
 export interface ConsolePayload {
+  flow: FlowSummary;
   org: string;
   period: { from: string; to: string };
   asOf: string;
@@ -69,7 +84,7 @@ export function detectEntity(raw: { headers: string[]; rows: string[][] }, name:
   return best;
 }
 
-export async function importFiles(files: { name: string; data: Buffer }[], suggest?: MappingSuggester) {
+export async function importFiles(files: { name: string; data: Buffer }[], suggest?: MappingSuggester, onFile?: (r: FileReport) => void) {
   const reports: FileReport[] = [];
   const results: ImportResult[] = [];
   for (const f of files) {
@@ -83,6 +98,8 @@ export async function importFiles(files: { name: string; data: Buffer }[], sugge
       mapping: res.mapping.map((m) => ({ header: m.header, field: m.field, source: m.source })),
       errors: res.errors.slice(0, 12).map((e) => ({ row: e.row, message: e.message })), ms: Math.round(performance.now() - t0),
     });
+    onFile?.(reports[reports.length - 1]);
+    await new Promise((r) => setImmediate(r)); // let the stream flush between files
   }
   return { reports, tables: toTables(results, ORG_ID) };
 }
@@ -95,14 +112,16 @@ export async function demoFiles() {
   });
 }
 
-export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'upload'; files?: { name: string; data: Buffer }[]; suggest?: MappingSuggester }): Promise<ConsolePayload> {
+export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'upload'; files?: { name: string; data: Buffer }[]; suggest?: MappingSuggester; onEvent?: (e: RunEvent) => void }): Promise<ConsolePayload> {
+  const emit = opts.onEvent ?? (() => {});
   const ds = generateGi(); // master data (customers, tariffs, FX, fleet costs, warehouse) comes from here in the demo
   let tables = ds.tables as Record<string, Record<string, unknown>[]>;
   let reports: FileReport[] = [];
   const t0 = performance.now();
   if (opts.mode !== 'generator') {
     const files = opts.mode === 'demo-files' ? await demoFiles() : opts.files ?? [];
-    const imp = await importFiles(files, opts.suggest);
+    emit({ t: 'start', files: files.map((f) => f.name) });
+    const imp = await importFiles(files, opts.suggest, (report) => emit({ t: 'file', report }));
     reports = imp.reports;
     tables = { ...tables, ...imp.tables };
   }
@@ -132,11 +151,26 @@ export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'u
     if (row) evidenceRows[`${e.source_table}:${e.source_id}`] = row;
   }
 
+  emit({ t: 'rules', byType, ms: Math.round(t2 - t1) });
+
+  const SRC: Record<string, string> = { transport_orders: 'Megbízások', shipment_events: 'Telematika', documents: 'CMR / POD', invoice_lines: 'Számlák' };
+  const sources = opts.mode === 'generator'
+    ? [['transport_orders', 'Megbízások'], ['shipment_events', 'Telematika'], ['documents', 'CMR / POD'], ['invoice_lines', 'Számlák']].map(([k, l]) => ({ key: k, label: l, rows: tables[k]?.length ?? 0 }))
+    : reports.map((f) => ({ key: f.entity, label: SRC[f.entity] ?? f.entityLabel, rows: f.stats.rows }));
+  const sum = (f: (x: FileReport) => number) => reports.reduce((a, x) => a + f(x), 0);
+  const flow: FlowSummary = {
+    sources,
+    load: opts.mode === 'generator' ? { rows: sources.reduce((a, x) => a + x.rows, 0), ok: sources.reduce((a, x) => a + x.rows, 0), rejected: 0, duplicates: 0 } : { rows: sum((x) => x.stats.rows), ok: sum((x) => x.stats.ok), rejected: sum((x) => x.stats.errors), duplicates: sum((x) => x.stats.duplicates) },
+    groups: (['bevétel', 'költség', 'kockázat', 'működés'] as const).map((g) => ({ group: g, count: anomalies.filter((a) => a.group === g).length, exposureEur: Math.round(anomalies.filter((a) => a.group === g).reduce((s2, a) => s2 + a.exposure_eur, 0)) })),
+    severity: { high: anomalies.filter((a) => a.severity === 'high').length, medium: anomalies.filter((a) => a.severity === 'medium').length, low: anomalies.filter((a) => a.severity === 'low').length },
+  };
+
   const exposure = anomalies.reduce((s, a) => s + a.exposure_eur, 0);
   const recoverable = anomalies.filter((a) => TYPE_GROUP[a.type] === 'bevétel' || TYPE_GROUP[a.type] === 'költség').filter((a) => a.type !== 'cost_increase').reduce((s, a) => s + a.exposure_eur, 0);
   const rows = ['transport_orders', 'shipment_events', 'documents', 'invoices', 'invoice_lines', 'cost_items', 'warehouse_movements'].reduce((s, t) => s + (tables[t]?.length ?? 0), 0);
 
-  return {
+  const payload: ConsolePayload = {
+    flow,
     org: String(ds.tables.organizations[0].name), period: PERIOD, asOf: AS_OF,
     source: opts.mode === 'generator' ? 'generator' : 'import', files: reports,
     timing: { importMs: Math.round(t1 - t0), rulesMs: Math.round(t2 - t1) },
@@ -144,4 +178,6 @@ export async function buildConsole(opts: { mode: 'generator' | 'demo-files' | 'u
     byType, anomalies, insights: res.insights, evidenceRows,
     evaluation: opts.mode === 'upload' ? null : evaluate(res.anomalies, ds.groundTruth, ds.noise),
   };
+  emit({ t: 'done', payload });
+  return payload;
 }
